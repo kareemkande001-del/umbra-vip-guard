@@ -1,0 +1,731 @@
+{
+  "entities": {
+    "AdminProfile": {
+      "title": "AdminProfile",
+      "description": "Authorized portal administrator record mapped to a verified Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the administrator.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address.",
+          "maxLength": 160
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Full display name of the administrator.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin record was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["uid", "email", "fullName", "createdAt", "updatedAt"]
+    },
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "Enrolled student profile for the 4-week UMBRA VIP security training portal.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the student owner.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "studentId": {
+          "type": "string",
+          "description": "Assigned institutional student identifier (e.g., UMB-STU-2026-001).",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "fullName": {
+          "type": "string",
+          "description": "Student full name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Student email address.",
+          "maxLength": 160
+        },
+        "phone": {
+          "type": "string",
+          "description": "Student contact telephone number.",
+          "maxLength": 32
+        },
+        "programmeTrack": {
+          "type": "string",
+          "description": "Selected 4-week security training track.",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "cohort": {
+          "type": "string",
+          "description": "Assigned cohort label.",
+          "minLength": 3,
+          "maxLength": 80
+        },
+        "durationWeeks": {
+          "type": "integer",
+          "description": "Course-specific training duration in weeks (1 to 16 weeks; e.g. 3-day/1-week courses store 1)."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Active", "On Hold", "Completed"],
+          "description": "Current enrolment status."
+        },
+        "clearanceStatus": {
+          "type": "string",
+          "enum": ["Verified", "Pending Review"],
+          "description": "Administrative clearance state."
+        },
+        "attendancePercent": {
+          "type": "integer",
+          "description": "Attendance percentage from 0 to 100."
+        },
+        "authProvider": {
+          "type": "string",
+          "enum": ["google", "portal"],
+          "description": "Primary authentication provider used to create the profile."
+        },
+        "certificateApproved": {
+          "type": "boolean",
+          "description": "Whether an administrator has approved the completion certificate."
+        },
+        "certificateNumber": {
+          "type": ["string", "null"],
+          "description": "Issued certificate reference number or null until approved.",
+          "maxLength": 48
+        },
+        "certificateApprovedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when administrator approved the certificate, or null."
+        },
+        "certificateApprovedBy": {
+          "type": ["string", "null"],
+          "description": "Name or email of approving administrator, or null.",
+          "maxLength": 120
+        },
+        "passportUrl": {
+          "type": ["string", "null"],
+          "description": "Authenticated server path or HTTPS URL of uploaded passport photograph (never base64).",
+          "maxLength": 300
+        },
+        "passportFilename": {
+          "type": ["string", "null"],
+          "description": "Original filename of the uploaded passport photograph.",
+          "maxLength": 140
+        },
+        "passportUploadedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Server timestamp when the passport photo was uploaded, or null."
+        },
+        "courseFeeNaira": {
+          "type": "integer",
+          "description": "Authoritative 4-week programme tuition fee in Nigerian Naira (NGN)."
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["Pending Payment", "Pending Verification", "Paid", "Rejected"],
+          "description": "Course tuition payment verification status gating access to the student portal."
+        },
+        "paymentMethod": {
+          "type": ["string", "null"],
+          "enum": ["Bank Transfer", "Online Checkout", "Corporate Invoice", null],
+          "description": "Selected payment method submitted by the student."
+        },
+        "paymentReference": {
+          "type": ["string", "null"],
+          "description": "Transfer or checkout transaction reference code.",
+          "maxLength": 120
+        },
+        "paymentReceiptUrl": {
+          "type": ["string", "null"],
+          "description": "Authenticated server path or HTTPS URL of uploaded payment proof receipt.",
+          "maxLength": 300
+        },
+        "paymentReceiptName": {
+          "type": ["string", "null"],
+          "description": "Original filename of uploaded payment proof receipt.",
+          "maxLength": 180
+        },
+        "paymentSubmittedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Server timestamp when payment proof was submitted, or null."
+        },
+        "paymentVerifiedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Server timestamp when administrator approved/rejected payment, or null."
+        },
+        "paymentVerifiedBy": {
+          "type": ["string", "null"],
+          "description": "Name or email of administrator who verified payment, or null.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of student enrolment."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest student profile update."
+        },
+        "lastLoginAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest authenticated sign-in."
+        }
+      },
+      "required": [
+        "uid",
+        "studentId",
+        "fullName",
+        "email",
+        "phone",
+        "programmeTrack",
+        "cohort",
+        "durationWeeks",
+        "status",
+        "clearanceStatus",
+        "attendancePercent",
+        "authProvider",
+        "certificateApproved",
+        "certificateNumber",
+        "certificateApprovedAt",
+        "certificateApprovedBy",
+        "passportUrl",
+        "passportFilename",
+        "passportUploadedAt",
+        "courseFeeNaira",
+        "paymentStatus",
+        "paymentMethod",
+        "paymentReference",
+        "paymentReceiptUrl",
+        "paymentReceiptName",
+        "paymentSubmittedAt",
+        "paymentVerifiedAt",
+        "paymentVerifiedBy",
+        "createdAt",
+        "updatedAt",
+        "lastLoginAt"
+      ]
+    },
+    "StudentModule": {
+      "title": "StudentModule",
+      "description": "Weekly coursework module (Weeks 1 to 4) belonging to an enrolled student.",
+      "type": "object",
+      "properties": {
+        "studentDocId": {
+          "type": "string",
+          "description": "Parent student document ID.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching parent student.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "weekNumber": {
+          "type": "integer",
+          "description": "Training week number between 1 and 4."
+        },
+        "code": {
+          "type": "string",
+          "description": "Module code such as UMB-W1.",
+          "minLength": 3,
+          "maxLength": 24
+        },
+        "title": {
+          "type": "string",
+          "description": "Coursework module title.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Not Started", "In Progress", "Completed"],
+          "description": "Module completion state."
+        },
+        "score": {
+          "type": ["integer", "null"],
+          "description": "Instructor evaluation score (0-100) or null if pending."
+        },
+        "studentNote": {
+          "type": "string",
+          "description": "Student study reflection note.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of module provisioning."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest module update."
+        }
+      },
+      "required": [
+        "studentDocId",
+        "uid",
+        "weekNumber",
+        "code",
+        "title",
+        "status",
+        "score",
+        "studentNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LoginLog": {
+      "title": "LoginLog",
+      "description": "Immutable authentication audit log entry for Student and Admin portal sign-ins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the acting user.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "admin"],
+          "description": "Portal role exercised during the event."
+        },
+        "identifier": {
+          "type": "string",
+          "description": "Student ID and/or email identifier.",
+          "minLength": 2,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name at login time.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "event": {
+          "type": "string",
+          "description": "Auditable event description.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["google", "password"],
+          "description": "Authentication mechanism used."
+        },
+        "success": {
+          "type": "boolean",
+          "description": "Whether the authentication attempt succeeded."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the login event occurred."
+        }
+      },
+      "required": ["uid", "role", "identifier", "displayName", "event", "provider", "success", "createdAt"]
+    },
+    "AcademyAssignment": {
+      "title": "AcademyAssignment",
+      "description": "Administrator-published Training Academy assignment brief visible to signed-in trainees.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "Assignment reference code (e.g., ASG-C01).",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "weekNumber": {
+          "type": "integer",
+          "description": "Training week number from 1 to 4."
+        },
+        "title": {
+          "type": "string",
+          "description": "Assignment title.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "description": "Detailed assignment brief and scenario.",
+          "minLength": 10,
+          "maxLength": 3000
+        },
+        "deliverables": {
+          "type": "string",
+          "description": "Expected submission deliverables and grading checklist.",
+          "minLength": 5,
+          "maxLength": 1000
+        },
+        "dueLabel": {
+          "type": "string",
+          "description": "Human-readable submission deadline label.",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "maxScore": {
+          "type": "integer",
+          "description": "Maximum achievable assignment score (typically 100)."
+        },
+        "published": {
+          "type": "boolean",
+          "description": "Whether the assignment is published to students."
+        },
+        "createdBy": {
+          "type": "string",
+          "description": "Administrator UID or email who created the assignment.",
+          "minLength": 2,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of assignment creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "code",
+        "weekNumber",
+        "title",
+        "description",
+        "deliverables",
+        "dueLabel",
+        "maxScore",
+        "published",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AssignmentSubmission": {
+      "title": "AssignmentSubmission",
+      "description": "Student assignment submission and instructor evaluation record.",
+      "type": "object",
+      "properties": {
+        "studentDocId": {
+          "type": "string",
+          "description": "Parent student document ID in /students.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching the parent student.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "studentIdCode": {
+          "type": "string",
+          "description": "Institutional student ID (UMB-STU-2026-...).",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Student display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "assignmentCode": {
+          "type": "string",
+          "description": "Assignment code (e.g., ASG-W1).",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "assignmentTitle": {
+          "type": "string",
+          "description": "Assignment title.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "weekNumber": {
+          "type": "integer",
+          "description": "Target training week (1-4)."
+        },
+        "responseText": {
+          "type": "string",
+          "description": "Written assignment submission response.",
+          "minLength": 10,
+          "maxLength": 5000
+        },
+        "attachmentName": {
+          "type": ["string", "null"],
+          "description": "Optional supporting document filename or reference title.",
+          "maxLength": 180
+        },
+        "attachmentUrl": {
+          "type": ["string", "null"],
+          "description": "Optional HTTPS link or document reference.",
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Submitted", "Graded"],
+          "description": "Submission review state."
+        },
+        "score": {
+          "type": ["integer", "null"],
+          "description": "Instructor-awarded score (0-100) or null if awaiting grading."
+        },
+        "instructorFeedback": {
+          "type": "string",
+          "description": "Instructor evaluation comments.",
+          "maxLength": 1000
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of submission."
+        },
+        "gradedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when graded by administrator, or null."
+        },
+        "gradedBy": {
+          "type": ["string", "null"],
+          "description": "Name or email of grading administrator, or null.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "studentDocId",
+        "uid",
+        "studentIdCode",
+        "studentName",
+        "assignmentCode",
+        "assignmentTitle",
+        "weekNumber",
+        "responseText",
+        "attachmentName",
+        "attachmentUrl",
+        "status",
+        "score",
+        "instructorFeedback",
+        "submittedAt",
+        "gradedAt",
+        "gradedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ExamSubmission": {
+      "title": "ExamSubmission",
+      "description": "Student final examination submission covering objective choices and practical written case.",
+      "type": "object",
+      "properties": {
+        "studentDocId": {
+          "type": "string",
+          "description": "Parent student document ID in /students.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID matching parent student.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "studentIdCode": {
+          "type": "string",
+          "description": "Institutional student ID (UMB-STU-2026-...).",
+          "minLength": 5,
+          "maxLength": 40
+        },
+        "studentName": {
+          "type": "string",
+          "description": "Student display name.",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "examCode": {
+          "type": "string",
+          "description": "Examination identifier (e.g., UMB-EXAM-2026).",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "examTitle": {
+          "type": "string",
+          "description": "Examination title.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "answers": {
+          "type": "array",
+          "description": "10 objective option indices ('0' to '3').",
+          "items": {
+            "type": "string"
+          }
+        },
+        "writtenResponse": {
+          "type": "string",
+          "description": "Section B written practical case response.",
+          "minLength": 10,
+          "maxLength": 4000
+        },
+        "status": {
+          "type": "string",
+          "enum": ["Submitted", "Graded"],
+          "description": "Examination marking status."
+        },
+        "objectiveScore": {
+          "type": ["integer", "null"],
+          "description": "Section A objective score (0-100) verified on grading."
+        },
+        "writtenScore": {
+          "type": ["integer", "null"],
+          "description": "Section B practical case score (0-100) assigned by instructor."
+        },
+        "finalScore": {
+          "type": ["integer", "null"],
+          "description": "Final weighted percentage score (0-100)."
+        },
+        "passed": {
+          "type": "boolean",
+          "description": "Whether the student met the 70% pass mark after official marking."
+        },
+        "instructorFeedback": {
+          "type": "string",
+          "description": "Examiner feedback and evaluation remarks.",
+          "maxLength": 1000
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of exam submission."
+        },
+        "gradedAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "Timestamp when graded by administrator, or null."
+        },
+        "gradedBy": {
+          "type": ["string", "null"],
+          "description": "Administrator name/email who verified and graded the exam.",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "studentDocId",
+        "uid",
+        "studentIdCode",
+        "studentName",
+        "examCode",
+        "examTitle",
+        "answers",
+        "writtenResponse",
+        "status",
+        "objectiveScore",
+        "writtenScore",
+        "finalScore",
+        "passed",
+        "instructorFeedback",
+        "submittedAt",
+        "gradedAt",
+        "gradedBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": {
+        "$ref": "#/entities/AdminProfile"
+      },
+      "description": "Registered portal administrator documents keyed by Firebase Auth UID."
+    },
+    "/students/{studentId}": {
+      "schema": {
+        "$ref": "#/entities/StudentProfile"
+      },
+      "description": "Enrolled student profiles for the 4-week programme, keyed by Firebase Auth UID."
+    },
+    "/students/{studentId}/modules/{moduleId}": {
+      "schema": {
+        "$ref": "#/entities/StudentModule"
+      },
+      "description": "Four weekly coursework modules (Weeks 1-4) belonging to each enrolled student."
+    },
+    "/academyAssignments/{assignmentId}": {
+      "schema": {
+        "$ref": "#/entities/AcademyAssignment"
+      },
+      "description": "Custom administrator-published Training Academy assignment briefs."
+    },
+    "/assignmentSubmissions/{submissionId}": {
+      "schema": {
+        "$ref": "#/entities/AssignmentSubmission"
+      },
+      "description": "Student assignment submissions linked to /students/{studentDocId} and graded by Admin."
+    },
+    "/examSubmissions/{submissionId}": {
+      "schema": {
+        "$ref": "#/entities/ExamSubmission"
+      },
+      "description": "Student 4-week final examination submissions linked to /students/{studentDocId} and graded by Admin."
+    },
+    "/loginLogs/{logId}": {
+      "schema": {
+        "$ref": "#/entities/LoginLog"
+      },
+      "description": "Append-only authentication audit log entries scoped to owner or administrator."
+    }
+  }
+}

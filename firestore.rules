@@ -1,0 +1,847 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net — default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitive Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'kareemkande001@gmail.com';
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        isBootstrappedAdmin() ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidPassportUrl(url) {
+      return url == null || (
+        url is string &&
+        url.size() >= 8 &&
+        url.size() <= 300 &&
+        (
+          url.matches('^/api/portal/students/passport/[a-zA-Z0-9._\\-]+$') ||
+          url.matches('^https://.*')
+        )
+      );
+    }
+
+    function isValidReceiptUrl(url) {
+      return url == null || (
+        url is string &&
+        url.size() >= 8 &&
+        url.size() <= 300 &&
+        (
+          url.matches('^/api/portal/students/receipt/[a-zA-Z0-9._\\-]+$') ||
+          url.matches('^https://.*')
+        )
+      );
+    }
+
+    // 3. Entity Validation Blueprints (called on BOTH create and update)
+    function isValidAdminProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'fullName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'fullName', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'studentId',
+          'fullName',
+          'email',
+          'phone',
+          'programmeTrack',
+          'cohort',
+          'durationWeeks',
+          'status',
+          'clearanceStatus',
+          'attendancePercent',
+          'authProvider',
+          'certificateApproved',
+          'certificateNumber',
+          'certificateApprovedAt',
+          'certificateApprovedBy',
+          'passportUrl',
+          'passportFilename',
+          'passportUploadedAt',
+          'courseFeeNaira',
+          'paymentStatus',
+          'paymentMethod',
+          'paymentReference',
+          'paymentReceiptUrl',
+          'paymentReceiptName',
+          'paymentSubmittedAt',
+          'paymentVerifiedAt',
+          'paymentVerifiedBy',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'studentId',
+          'fullName',
+          'email',
+          'phone',
+          'programmeTrack',
+          'cohort',
+          'durationWeeks',
+          'status',
+          'clearanceStatus',
+          'attendancePercent',
+          'authProvider',
+          'certificateApproved',
+          'certificateNumber',
+          'certificateApprovedAt',
+          'certificateApprovedBy',
+          'passportUrl',
+          'passportFilename',
+          'passportUploadedAt',
+          'courseFeeNaira',
+          'paymentStatus',
+          'paymentMethod',
+          'paymentReference',
+          'paymentReceiptUrl',
+          'paymentReceiptName',
+          'paymentSubmittedAt',
+          'paymentVerifiedAt',
+          'paymentVerifiedBy',
+          'createdAt',
+          'updatedAt',
+          'lastLoginAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.studentId is string && data.studentId.size() >= 5 && data.studentId.size() <= 40
+        && data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 160
+        && data.phone is string && data.phone.size() <= 32
+        && data.programmeTrack is string && data.programmeTrack.size() >= 3 && data.programmeTrack.size() <= 120
+        && data.cohort is string && data.cohort.size() >= 3 && data.cohort.size() <= 80
+        && data.durationWeeks is int && data.durationWeeks >= 1 && data.durationWeeks <= 16
+        && data.status in ['Active', 'On Hold', 'Completed']
+        && data.clearanceStatus in ['Verified', 'Pending Review']
+        && data.attendancePercent is int && data.attendancePercent >= 0 && data.attendancePercent <= 100
+        && data.authProvider in ['google', 'portal']
+        && data.certificateApproved is bool
+        && (data.certificateNumber == null || (data.certificateNumber is string && data.certificateNumber.size() >= 6 && data.certificateNumber.size() <= 48))
+        && (data.certificateApprovedAt == null || data.certificateApprovedAt is timestamp)
+        && (data.certificateApprovedBy == null || (data.certificateApprovedBy is string && data.certificateApprovedBy.size() >= 2 && data.certificateApprovedBy.size() <= 120))
+        && isValidPassportUrl(data.passportUrl)
+        && (data.passportFilename == null || (data.passportFilename is string && data.passportFilename.size() >= 1 && data.passportFilename.size() <= 140))
+        && (data.passportUploadedAt == null || data.passportUploadedAt is timestamp)
+        && data.courseFeeNaira is int && data.courseFeeNaira >= 10000 && data.courseFeeNaira <= 5000000
+        && data.paymentStatus in ['Pending Payment', 'Pending Verification', 'Paid', 'Rejected']
+        && (data.paymentMethod == null || data.paymentMethod in ['Bank Transfer', 'Online Checkout', 'Corporate Invoice'])
+        && (data.paymentReference == null || (data.paymentReference is string && data.paymentReference.size() >= 2 && data.paymentReference.size() <= 120))
+        && isValidReceiptUrl(data.paymentReceiptUrl)
+        && (data.paymentReceiptName == null || (data.paymentReceiptName is string && data.paymentReceiptName.size() >= 1 && data.paymentReceiptName.size() <= 180))
+        && (data.paymentSubmittedAt == null || data.paymentSubmittedAt is timestamp)
+        && (data.paymentVerifiedAt == null || data.paymentVerifiedAt is timestamp)
+        && (data.paymentVerifiedBy == null || (data.paymentVerifiedBy is string && data.paymentVerifiedBy.size() >= 2 && data.paymentVerifiedBy.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp
+        && data.lastLoginAt is timestamp;
+    }
+
+    function isValidStudentModule(data) {
+      return data.keys().hasAll([
+          'studentDocId',
+          'uid',
+          'weekNumber',
+          'code',
+          'title',
+          'status',
+          'score',
+          'studentNote',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentDocId',
+          'uid',
+          'weekNumber',
+          'code',
+          'title',
+          'status',
+          'score',
+          'studentNote',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.studentDocId is string && data.studentDocId.size() >= 1 && data.studentDocId.size() <= 128
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.weekNumber is int && data.weekNumber >= 1 && data.weekNumber <= 4
+        && data.code is string && data.code.size() >= 3 && data.code.size() <= 24
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.status in ['Not Started', 'In Progress', 'Completed']
+        && (data.score == null || (data.score is int && data.score >= 0 && data.score <= 100))
+        && data.studentNote is string && data.studentNote.size() <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoginLog(data) {
+      return data.keys().hasAll([
+          'uid',
+          'role',
+          'identifier',
+          'displayName',
+          'event',
+          'provider',
+          'success',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'role',
+          'identifier',
+          'displayName',
+          'event',
+          'provider',
+          'success',
+          'createdAt'
+        ])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.role in ['student', 'admin']
+        && data.identifier is string && data.identifier.size() >= 2 && data.identifier.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.event is string && data.event.size() >= 3 && data.event.size() <= 160
+        && data.provider in ['google', 'password']
+        && data.success is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAcademyAssignment(data) {
+      return data.keys().hasAll([
+          'code',
+          'weekNumber',
+          'title',
+          'description',
+          'deliverables',
+          'dueLabel',
+          'maxScore',
+          'published',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code',
+          'weekNumber',
+          'title',
+          'description',
+          'deliverables',
+          'dueLabel',
+          'maxScore',
+          'published',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.code is string && data.code.size() >= 3 && data.code.size() <= 32
+        && data.weekNumber is int && data.weekNumber >= 1 && data.weekNumber <= 4
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 160
+        && data.description is string && data.description.size() >= 10 && data.description.size() <= 3000
+        && data.deliverables is string && data.deliverables.size() >= 5 && data.deliverables.size() <= 1000
+        && data.dueLabel is string && data.dueLabel.size() >= 3 && data.dueLabel.size() <= 120
+        && data.maxScore is int && data.maxScore >= 1 && data.maxScore <= 100
+        && data.published is bool
+        && data.createdBy is string && data.createdBy.size() >= 2 && data.createdBy.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAssignmentSubmission(data) {
+      return data.keys().hasAll([
+          'studentDocId',
+          'uid',
+          'studentIdCode',
+          'studentName',
+          'assignmentCode',
+          'assignmentTitle',
+          'weekNumber',
+          'responseText',
+          'attachmentName',
+          'attachmentUrl',
+          'status',
+          'score',
+          'instructorFeedback',
+          'submittedAt',
+          'gradedAt',
+          'gradedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentDocId',
+          'uid',
+          'studentIdCode',
+          'studentName',
+          'assignmentCode',
+          'assignmentTitle',
+          'weekNumber',
+          'responseText',
+          'attachmentName',
+          'attachmentUrl',
+          'status',
+          'score',
+          'instructorFeedback',
+          'submittedAt',
+          'gradedAt',
+          'gradedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.studentDocId is string && data.studentDocId.size() >= 1 && data.studentDocId.size() <= 128
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.studentIdCode is string && data.studentIdCode.size() >= 5 && data.studentIdCode.size() <= 40
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 120
+        && data.assignmentCode is string && data.assignmentCode.size() >= 3 && data.assignmentCode.size() <= 32
+        && data.assignmentTitle is string && data.assignmentTitle.size() >= 3 && data.assignmentTitle.size() <= 160
+        && data.weekNumber is int && data.weekNumber >= 1 && data.weekNumber <= 4
+        && data.responseText is string && data.responseText.size() >= 10 && data.responseText.size() <= 5000
+        && (data.attachmentName == null || (data.attachmentName is string && data.attachmentName.size() >= 1 && data.attachmentName.size() <= 180))
+        && (data.attachmentUrl == null || (data.attachmentUrl is string && data.attachmentUrl.size() >= 8 && data.attachmentUrl.size() <= 500 && data.attachmentUrl.matches('^https://.*')))
+        && data.status in ['Submitted', 'Graded']
+        && (data.score == null || (data.score is int && data.score >= 0 && data.score <= 100))
+        && data.instructorFeedback is string && data.instructorFeedback.size() <= 1000
+        && data.submittedAt is timestamp
+        && (data.gradedAt == null || data.gradedAt is timestamp)
+        && (data.gradedBy == null || (data.gradedBy is string && data.gradedBy.size() >= 2 && data.gradedBy.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExamSubmission(data) {
+      return data.keys().hasAll([
+          'studentDocId',
+          'uid',
+          'studentIdCode',
+          'studentName',
+          'examCode',
+          'examTitle',
+          'answers',
+          'writtenResponse',
+          'status',
+          'objectiveScore',
+          'writtenScore',
+          'finalScore',
+          'passed',
+          'instructorFeedback',
+          'submittedAt',
+          'gradedAt',
+          'gradedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'studentDocId',
+          'uid',
+          'studentIdCode',
+          'studentName',
+          'examCode',
+          'examTitle',
+          'answers',
+          'writtenResponse',
+          'status',
+          'objectiveScore',
+          'writtenScore',
+          'finalScore',
+          'passed',
+          'instructorFeedback',
+          'submittedAt',
+          'gradedAt',
+          'gradedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.studentDocId is string && data.studentDocId.size() >= 1 && data.studentDocId.size() <= 128
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
+        && data.studentIdCode is string && data.studentIdCode.size() >= 5 && data.studentIdCode.size() <= 40
+        && data.studentName is string && data.studentName.size() >= 2 && data.studentName.size() <= 120
+        && data.examCode is string && data.examCode.size() >= 3 && data.examCode.size() <= 32
+        && data.examTitle is string && data.examTitle.size() >= 3 && data.examTitle.size() <= 160
+        && data.answers is list && data.answers.size() == 10 && data.answers[0] is string && data.answers.hasOnly(['0', '1', '2', '3'])
+        && data.writtenResponse is string && data.writtenResponse.size() >= 10 && data.writtenResponse.size() <= 4000
+        && data.status in ['Submitted', 'Graded']
+        && (data.objectiveScore == null || (data.objectiveScore is int && data.objectiveScore >= 0 && data.objectiveScore <= 100))
+        && (data.writtenScore == null || (data.writtenScore is int && data.writtenScore >= 0 && data.writtenScore <= 100))
+        && (data.finalScore == null || (data.finalScore is int && data.finalScore >= 0 && data.finalScore <= 100))
+        && data.passed is bool
+        && data.instructorFeedback is string && data.instructorFeedback.size() <= 1000
+        && data.submittedAt is timestamp
+        && (data.gradedAt == null || data.gradedAt is timestamp)
+        && (data.gradedBy == null || (data.gradedBy is string && data.gradedBy.size() >= 2 && data.gradedBy.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection: /admins/{adminId}
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(adminId)
+        && isValidAdminProfile(incoming())
+        && incoming().uid == adminId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isAdmin() || (isBootstrappedAdmin() && adminId == request.auth.uid));
+      allow update: if isVerifiedUser()
+        && isValidId(adminId)
+        && isValidAdminProfile(incoming())
+        && isAdmin()
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'email', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 5. Collection: /students/{studentId}
+    match /students/{studentId} {
+      allow get: if isSignedIn()
+        && isValidId(studentId)
+        && (request.auth.uid == studentId || isAdmin() || (resource != null && existing().uid == request.auth.uid));
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+
+      allow create: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudentProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().lastLoginAt == request.time
+        && incoming().durationWeeks is int && incoming().durationWeeks >= 1 && incoming().durationWeeks <= 16
+        && (
+          isAdmin() ||
+          (
+            studentId == request.auth.uid
+            && incoming().uid == request.auth.uid
+            && incoming().status == 'Active'
+            && incoming().clearanceStatus == 'Pending Review'
+            && incoming().attendancePercent == 100
+            && incoming().certificateApproved == false
+            && incoming().certificateNumber == null
+            && incoming().certificateApprovedAt == null
+            && incoming().certificateApprovedBy == null
+            && incoming().paymentStatus == 'Pending Payment'
+            && incoming().paymentMethod == null
+            && incoming().paymentReference == null
+            && incoming().paymentReceiptUrl == null
+            && incoming().paymentReceiptName == null
+            && incoming().paymentSubmittedAt == null
+            && incoming().paymentVerifiedAt == null
+            && incoming().paymentVerifiedBy == null
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(studentId)
+        && isValidStudentProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().studentId == existing().studentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!incoming().certificateApproved || (incoming().status == 'Completed' && incoming().paymentStatus == 'Paid'))
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName',
+              'phone',
+              'programmeTrack',
+              'cohort',
+              'durationWeeks',
+              'status',
+              'clearanceStatus',
+              'attendancePercent',
+              'certificateApproved',
+              'certificateNumber',
+              'certificateApprovedAt',
+              'certificateApprovedBy',
+              'passportUrl',
+              'passportFilename',
+              'passportUploadedAt',
+              'courseFeeNaira',
+              'paymentStatus',
+              'paymentMethod',
+              'paymentReference',
+              'paymentReceiptUrl',
+              'paymentReceiptName',
+              'paymentSubmittedAt',
+              'paymentVerifiedAt',
+              'paymentVerifiedBy',
+              'updatedAt',
+              'lastLoginAt'
+            ])
+          ) ||
+          (
+            existing().uid == request.auth.uid
+            && existing().status != 'Completed'
+            && (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['lastLoginAt', 'updatedAt'])
+                && incoming().lastLoginAt == request.time
+              ) ||
+              (
+                (!('paymentStatus' in existing()) || !('passportUrl' in existing()) || !('certificateApproved' in existing()))
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'certificateApproved',
+                  'certificateNumber',
+                  'certificateApprovedAt',
+                  'certificateApprovedBy',
+                  'passportUrl',
+                  'passportFilename',
+                  'passportUploadedAt',
+                  'courseFeeNaira',
+                  'paymentStatus',
+                  'paymentMethod',
+                  'paymentReference',
+                  'paymentReceiptUrl',
+                  'paymentReceiptName',
+                  'paymentSubmittedAt',
+                  'paymentVerifiedAt',
+                  'paymentVerifiedBy',
+                  'lastLoginAt',
+                  'updatedAt'
+                ])
+                && incoming().certificateApproved == false
+                && incoming().certificateNumber == null
+                && incoming().certificateApprovedAt == null
+                && incoming().certificateApprovedBy == null
+                && incoming().passportUrl == null
+                && incoming().passportFilename == null
+                && incoming().passportUploadedAt == null
+                && incoming().paymentStatus == 'Pending Payment'
+                && incoming().paymentMethod == null
+                && incoming().paymentReference == null
+                && incoming().paymentReceiptUrl == null
+                && incoming().paymentReceiptName == null
+                && incoming().paymentSubmittedAt == null
+                && incoming().paymentVerifiedAt == null
+                && incoming().paymentVerifiedBy == null
+                && incoming().lastLoginAt == request.time
+              ) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['phone', 'updatedAt'])
+              ) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly([
+                  'passportUrl',
+                  'passportFilename',
+                  'passportUploadedAt',
+                  'updatedAt'
+                ])
+                && incoming().passportUrl != null
+                && incoming().passportUploadedAt == request.time
+              ) ||
+              (
+                existing().paymentStatus != 'Paid'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'paymentStatus',
+                  'paymentMethod',
+                  'paymentReference',
+                  'paymentReceiptUrl',
+                  'paymentReceiptName',
+                  'paymentSubmittedAt',
+                  'updatedAt'
+                ])
+                && incoming().paymentStatus == 'Pending Verification'
+                && incoming().paymentMethod != null
+                && incoming().paymentReference != null
+                && incoming().paymentSubmittedAt == request.time
+                && incoming().paymentVerifiedAt == null
+                && incoming().paymentVerifiedBy == null
+              )
+            )
+          )
+        );
+
+      allow delete: if false;
+
+      // 6. Subcollection: /students/{studentId}/modules/{moduleId} (Master Gate + Payment Gate)
+      match /modules/{moduleId} {
+        function parentStudent() {
+          return get(/databases/$(database)/documents/students/$(studentId)).data;
+        }
+
+        function isParentOwnerPaid() {
+          return exists(/databases/$(database)/documents/students/$(studentId))
+            && parentStudent().uid == request.auth.uid
+            && parentStudent().paymentStatus == 'Paid';
+        }
+
+        allow get: if isSignedIn()
+          && isValidId(studentId)
+          && isValidId(moduleId)
+          && (isAdmin() || isParentOwnerPaid());
+
+        allow list: if isSignedIn()
+          && isValidId(studentId)
+          && (isAdmin() || (existing().uid == request.auth.uid && parentStudent().paymentStatus == 'Paid'));
+
+        allow create: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(moduleId)
+          && isValidStudentModule(incoming())
+          && incoming().studentDocId == studentId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/students/$(studentId))
+          && (
+            isAdmin() ||
+            (
+              parentStudent().uid == request.auth.uid
+              && parentStudent().paymentStatus == 'Paid'
+              && incoming().uid == request.auth.uid
+              && incoming().score == null
+            )
+          );
+
+        allow update: if isVerifiedUser()
+          && isValidId(studentId)
+          && isValidId(moduleId)
+          && isValidStudentModule(incoming())
+          && incoming().studentDocId == existing().studentDocId
+          && incoming().uid == existing().uid
+          && incoming().weekNumber == existing().weekNumber
+          && incoming().code == existing().code
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/students/$(studentId))
+          && (
+            (
+              isAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'status', 'score', 'studentNote', 'updatedAt'])
+            ) ||
+            (
+              parentStudent().uid == request.auth.uid
+              && parentStudent().paymentStatus == 'Paid'
+              && existing().status != 'Completed'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'studentNote', 'updatedAt'])
+            )
+          );
+
+        allow delete: if false;
+      }
+    }
+
+    // 7. Collection: /academyAssignments/{assignmentId}
+    match /academyAssignments/{assignmentId} {
+      allow get: if isSignedIn() && isValidId(assignmentId) && (isAdmin() || existing().published == true);
+      allow list: if isSignedIn() && (isAdmin() || existing().published == true);
+
+      allow create: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidAcademyAssignment(incoming())
+        && isAdmin()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidAcademyAssignment(incoming())
+        && isAdmin()
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'code',
+          'weekNumber',
+          'title',
+          'description',
+          'deliverables',
+          'dueLabel',
+          'maxScore',
+          'published',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 8. Collection: /assignmentSubmissions/{submissionId} (Master Gate + Payment Gate)
+    match /assignmentSubmissions/{submissionId} {
+      allow get: if isSignedIn()
+        && isValidId(submissionId)
+        && (isAdmin() || (resource != null && existing().uid == request.auth.uid));
+
+      allow list: if isSignedIn() && (isAdmin() || existing().uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(submissionId)
+        && isValidAssignmentSubmission(incoming())
+        && incoming().submittedAt == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/students/$(incoming().studentDocId))
+        && (
+          isAdmin() ||
+          (
+            get(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.uid == request.auth.uid
+            && get(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.paymentStatus == 'Paid'
+            && incoming().uid == request.auth.uid
+            && incoming().status == 'Submitted'
+            && incoming().score == null
+            && incoming().instructorFeedback == ''
+            && incoming().gradedAt == null
+            && incoming().gradedBy == null
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(submissionId)
+        && isValidAssignmentSubmission(incoming())
+        && incoming().studentDocId == existing().studentDocId
+        && incoming().uid == existing().uid
+        && incoming().studentIdCode == existing().studentIdCode
+        && incoming().assignmentCode == existing().assignmentCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'score',
+              'instructorFeedback',
+              'gradedAt',
+              'gradedBy',
+              'updatedAt'
+            ])
+          ) ||
+          (
+            existing().uid == request.auth.uid
+            && get(/databases/$(database)/documents/students/$(existing().studentDocId)).data.paymentStatus == 'Paid'
+            && existing().status == 'Submitted'
+            && incoming().status == 'Submitted'
+            && incoming().score == null
+            && incoming().instructorFeedback == ''
+            && incoming().gradedAt == null
+            && incoming().gradedBy == null
+            && incoming().submittedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'responseText',
+              'attachmentName',
+              'attachmentUrl',
+              'submittedAt',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 9. Collection: /examSubmissions/{submissionId} (Master Gate + Payment Gate)
+    match /examSubmissions/{submissionId} {
+      allow get: if isSignedIn()
+        && isValidId(submissionId)
+        && (isAdmin() || (resource != null && existing().uid == request.auth.uid));
+
+      allow list: if isSignedIn() && (isAdmin() || existing().uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(submissionId)
+        && isValidExamSubmission(incoming())
+        && incoming().submittedAt == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/students/$(incoming().studentDocId))
+        && (
+          isAdmin() ||
+          (
+            get(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.uid == request.auth.uid
+            && get(/databases/$(database)/documents/students/$(incoming().studentDocId)).data.paymentStatus == 'Paid'
+            && incoming().uid == request.auth.uid
+            && incoming().status == 'Submitted'
+            && incoming().objectiveScore == null
+            && incoming().writtenScore == null
+            && incoming().finalScore == null
+            && incoming().passed == false
+            && incoming().instructorFeedback == ''
+            && incoming().gradedAt == null
+            && incoming().gradedBy == null
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(submissionId)
+        && isValidExamSubmission(incoming())
+        && isAdmin()
+        && incoming().studentDocId == existing().studentDocId
+        && incoming().uid == existing().uid
+        && incoming().studentIdCode == existing().studentIdCode
+        && incoming().examCode == existing().examCode
+        && incoming().answers == existing().answers
+        && incoming().writtenResponse == existing().writtenResponse
+        && incoming().submittedAt == existing().submittedAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'objectiveScore',
+          'writtenScore',
+          'finalScore',
+          'passed',
+          'instructorFeedback',
+          'gradedAt',
+          'gradedBy',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // 10. Collection: /loginLogs/{logId} (Immutable Audit Logs)
+    match /loginLogs/{logId} {
+      allow get: if isSignedIn()
+        && isValidId(logId)
+        && (isAdmin() || (resource != null && existing().uid == request.auth.uid));
+
+      allow list: if isSignedIn() && (isAdmin() || existing().uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidLoginLog(incoming())
+        && incoming().createdAt == request.time
+        && (
+          (isAdmin() && incoming().uid == request.auth.uid) ||
+          (incoming().uid == request.auth.uid && incoming().role == 'student')
+        );
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
