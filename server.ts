@@ -2692,50 +2692,6 @@ async function startServer() {
     });
   });
 
-  const WP_EXPORTS_DIR = path.resolve(ROOT_DIR, 'wordpress-exports');
-  const WP_EXPORT_FILES = {
-    theme: {
-      id: 'theme',
-      filename: 'umbra-vip-security-theme.zip',
-      downloadUrl: '/api/export/wordpress-theme',
-    },
-    plugin: {
-      id: 'plugin',
-      filename: 'umbra-training-academy-plugin.zip',
-      downloadUrl: '/api/export/wordpress-plugin',
-    },
-  } as const;
-
-  app.get('/api/export/status', (_req: Request, res: Response) => {
-    const packages = Object.values(WP_EXPORT_FILES).map((pkg) => {
-      const filePath = path.resolve(WP_EXPORTS_DIR, pkg.filename);
-      const exists = fs.existsSync(filePath);
-      const sizeBytes = exists ? fs.statSync(filePath).size : 0;
-      return {...pkg, exists, sizeBytes};
-    });
-    res.json({packages});
-  });
-
-  app.get('/api/export/wordpress-theme', (_req: Request, res: Response) => {
-    const filePath = path.resolve(WP_EXPORTS_DIR, WP_EXPORT_FILES.theme.filename);
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({error: 'WordPress theme archive not found.'});
-      return;
-    }
-    res.setHeader('Content-Type', 'application/zip');
-    res.download(filePath, WP_EXPORT_FILES.theme.filename);
-  });
-
-  app.get('/api/export/wordpress-plugin', (_req: Request, res: Response) => {
-    const filePath = path.resolve(WP_EXPORTS_DIR, WP_EXPORT_FILES.plugin.filename);
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({error: 'WordPress academy plugin archive not found.'});
-      return;
-    }
-    res.setHeader('Content-Type', 'application/zip');
-    res.download(filePath, WP_EXPORT_FILES.plugin.filename);
-  });
-
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({error: 'API endpoint not found.'});
   });

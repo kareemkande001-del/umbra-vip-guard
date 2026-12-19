@@ -15,7 +15,6 @@ import {PortalPage} from './pages/PortalPage';
 import {RecruitmentPage} from './pages/RecruitmentPage';
 import {ServicesOverviewPage} from './pages/ServicesOverviewPage';
 import {StorePage} from './pages/StorePage';
-import {WordPressExportPage} from './pages/WordPressExportPage';
 
 function normalizePath(rawPath: string): string {
   const [withoutHash] = rawPath.split('#');
@@ -119,9 +118,6 @@ export default function App() {
     }
     if (currentPath === '/terms-of-service') {
       return <TermsOfServicePage />;
-    }
-    if (currentPath === '/wordpress-export') {
-      return <WordPressExportPage />;
     }
     return <HomePage onNavigate={navigate} />;
   };

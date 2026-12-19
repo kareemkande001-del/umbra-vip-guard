@@ -39,7 +39,6 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import {WordPressExportPanel} from '../components/WordPressExportPanel';
 import {
   AssignmentSubmissionItem,
   ExamSubmissionItem,
@@ -95,7 +94,7 @@ type StudentTab =
   | 'id-card'
   | 'certificate'
   | 'login-history';
-type AdminTab = 'students' | 'assessments' | 'logs' | 'enquiries' | 'wordpress';
+type AdminTab = 'students' | 'assessments' | 'logs' | 'enquiries';
 type AuthBackend = 'express' | 'firebase';
 
 interface PortalUser {
@@ -2564,7 +2563,6 @@ export const PortalPage: React.FC = () => {
                 ...(currentUser.backend === 'express'
                   ? [{id: 'enquiries' as AdminTab, label: `Website Enquiries (${allSubmissions.length})`}]
                   : []),
-                {id: 'wordpress', label: 'WordPress Export'},
               ] as {id: AdminTab; label: string}[]
             ).map((tab) => (
               <button
@@ -3129,8 +3127,6 @@ export const PortalPage: React.FC = () => {
               )}
             </div>
           )}
-
-          {adminTab === 'wordpress' && <WordPressExportPanel />}
         </section>
       </div>
     );
