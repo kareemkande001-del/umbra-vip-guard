@@ -9,7 +9,9 @@ import {
   WHY_PARTNER_POINTS,
 } from '../data/siteData';
 import {DepartmentIcon} from '../components/DepartmentIcon';
+import {FaqSection} from '../components/FaqSection';
 import {MediaFrame} from '../components/MediaFrame';
+import {TestimonialsSection} from '../components/TestimonialsSection';
 import {UmbraLogo} from '../components/UmbraLogo';
 
 interface HomePageProps {
@@ -399,6 +401,12 @@ export const HomePage: React.FC<HomePageProps> = ({onNavigate}) => {
           </div>
         </div>
       </section>
+
+      {/* 5B. VERIFIED CLIENT TESTIMONIALS */}
+      <TestimonialsSection />
+
+      {/* 5C. FREQUENTLY ASKED QUESTIONS */}
+      <FaqSection onNavigate={onNavigate} />
 
       {/* 6. CALL TO ACTION */}
       <section className="bg-[#101116] text-white py-16 lg:py-20">

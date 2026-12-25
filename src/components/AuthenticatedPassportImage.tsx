@@ -1,20 +1,10 @@
 import React, {useEffect, useState} from 'react';
-import {auth} from '../firebase';
 
 export async function getActivePortalBearerToken(
-  backend: 'express' | 'firebase',
+  _backend: 'express' | 'firebase',
   sessionToken: string | null,
 ): Promise<string | null> {
-  if (backend === 'express') {
-    return sessionToken;
-  }
-  const currentUser = auth.currentUser;
-  if (!currentUser) return sessionToken;
-  try {
-    return await currentUser.getIdToken();
-  } catch {
-    return sessionToken;
-  }
+  return sessionToken;
 }
 
 export function useAuthenticatedMediaSrc(

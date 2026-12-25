@@ -1,24 +1,5 @@
 import React, {useCallback, useEffect, useState} from 'react';
 import {
-  User as FirebaseUser,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut as firebaseSignOut,
-} from 'firebase/auth';
-import {
-  Timestamp,
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
-import {
   AlertCircle,
   Award,
   BookCheck,
@@ -29,6 +10,7 @@ import {
   ClipboardCheck,
   ClipboardList,
   Clock,
+  Copy,
   CreditCard,
   Download,
   GraduationCap,
@@ -66,7 +48,6 @@ import {
 } from '../data/academyAssessments';
 import {
   HERO_IMAGES,
-  PORTAL_FOUR_WEEK_CURRICULUM,
   PORTAL_PROGRAMME_TRACKS,
   PORTAL_TRAINING_DURATION,
   formatCourseDuration,
@@ -75,16 +56,37 @@ import {
   getCourseDurationWeeks,
   getCourseFeeNaira,
 } from '../data/siteData';
-import {
-  BOOTSTRAPPED_ADMIN_EMAIL,
-  OperationType,
-  auth,
-  db,
-  googleProvider,
-  handleFirestoreError,
-} from '../firebase';
+import {signInWithPopup, signOut as firebaseSignOut} from 'firebase/auth';
+import {useAcademyPortal} from '../context/AcademyPortalContext';
+import {auth, googleProvider} from '../firebase';
 
-type AuthMode = 'student-login' | 'student-register' | 'admin-login';
+const GoogleBadgeIcon: React.FC<{className?: string}> = ({className = 'w-4 h-4'}) => (
+  <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+    <path
+      fill="#4285F4"
+      d="M23.49 12.27c0-.82-.07-1.64-.21-2.44H12v4.62h6.46a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.55-5.15 3.55-8.8Z"
+    />
+    <path
+      fill="#34A853"
+      d="M12 24c3.24 0 5.96-1.07 7.94-2.93l-3.87-3c-1.07.72-2.44 1.15-4.07 1.15-3.13 0-5.78-2.11-6.73-4.96H1.28v3.1A12 12 0 0 0 12 24Z"
+    />
+    <path
+      fill="#FBBC05"
+      d="M5.27 14.26A7.2 7.2 0 0 1 4.9 12c0-.79.14-1.56.37-2.26v-3.1H1.28A12 12 0 0 0 0 12c0 1.94.46 3.77 1.28 5.36l3.99-3.1Z"
+    />
+    <path
+      fill="#EA4335"
+      d="M12 4.78c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.23 0 12 0A12 12 0 0 0 1.28 6.64l3.99 3.1c.95-2.85 3.6-4.96 6.73-4.96Z"
+    />
+  </svg>
+);
+
+type AuthMode =
+  | 'student-login'
+  | 'student-register'
+  | 'student-forgot'
+  | 'admin-login'
+  | 'admin-register';
 type StudentTab =
   | 'modules'
   | 'study-materials'
@@ -94,8 +96,8 @@ type StudentTab =
   | 'id-card'
   | 'certificate'
   | 'login-history';
-type AdminTab = 'students' | 'assessments' | 'logs' | 'enquiries';
-type AuthBackend = 'express' | 'firebase';
+type AdminTab = 'students' | 'assessments' | 'logs' | 'admins' | 'enquiries';
+type AuthBackend = 'express';
 
 interface PortalUser {
   id: string;
@@ -154,6 +156,8 @@ interface StudentProfile {
   paymentSubmittedAt?: string | null;
   paymentVerifiedAt?: string | null;
   paymentVerifiedBy?: string | null;
+  resetRequestedAt?: string | null;
+  hasActiveResetCode?: boolean;
   createdAt: string;
   lastLoginAt: string | null;
   modules: StudentModule[];
@@ -180,33 +184,42 @@ interface SubmissionItem {
   payload: Record<string, unknown>;
 }
 
+interface AdminSummary {
+  id: string;
+  fullName: string;
+  email: string;
+  createdAt: string;
+  lastLoginAt: string | null;
+}
+
+interface AdminInviteSummary {
+  id: string;
+  label: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+  usedByEmail: string | null;
+  status: 'Active' | 'Used' | 'Expired';
+}
+
 interface PortalStatus {
   adminConfigured: boolean;
+  adminCount?: number;
   envPasscodeActive: boolean;
   studentCount: number;
 }
 
-function buildFourWeekSchedule(track: string): StudentScheduleItem[] {
-  return PORTAL_FOUR_WEEK_CURRICULUM.map((week) => ({
-    id: `week-${week.weekNumber}`,
-    dateLabel: week.dateLabel,
-    title: week.weekNumber === 2 ? `${track} — ${week.titleSuffix}` : week.titleSuffix,
-    venue: week.venue,
-    instructor: week.instructor,
-  }));
-}
-
-function buildSafeId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}-${Date.now()}-${rand}`;
-}
-
-function timestampToIso(value: unknown): string {
-  if (value instanceof Timestamp) {
-    return value.toDate().toISOString();
+async function safeReadJson<T = Record<string, unknown>>(res: Response): Promise<T | null> {
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return null;
   }
-  if (typeof value === 'string') return value;
-  return new Date().toISOString();
+  try {
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
 function formatDateTime(iso: string | null): string {
@@ -222,52 +235,15 @@ function formatDateTime(iso: string | null): string {
   });
 }
 
-function buildLegacyStudentBackfill(
-  raw: Record<string, unknown>,
-  track: string,
-): Record<string, unknown> {
-  const backfill: Record<string, unknown> = {};
-  if (!('certificateApproved' in raw)) backfill.certificateApproved = false;
-  if (!('certificateNumber' in raw)) backfill.certificateNumber = null;
-  if (!('certificateApprovedAt' in raw)) backfill.certificateApprovedAt = null;
-  if (!('certificateApprovedBy' in raw)) backfill.certificateApprovedBy = null;
-  if (!('passportUrl' in raw)) backfill.passportUrl = null;
-  if (!('passportFilename' in raw)) backfill.passportFilename = null;
-  if (!('passportUploadedAt' in raw)) backfill.passportUploadedAt = null;
-  if (!('courseFeeNaira' in raw)) backfill.courseFeeNaira = getCourseFeeNaira(track);
-  if (!('paymentStatus' in raw)) backfill.paymentStatus = 'Pending Payment';
-  if (!('paymentMethod' in raw)) backfill.paymentMethod = null;
-  if (!('paymentReference' in raw)) backfill.paymentReference = null;
-  if (!('paymentReceiptUrl' in raw)) backfill.paymentReceiptUrl = null;
-  if (!('paymentReceiptName' in raw)) backfill.paymentReceiptName = null;
-  if (!('paymentSubmittedAt' in raw)) backfill.paymentSubmittedAt = null;
-  if (!('paymentVerifiedAt' in raw)) backfill.paymentVerifiedAt = null;
-  if (!('paymentVerifiedBy' in raw)) backfill.paymentVerifiedBy = null;
-  return backfill;
+
+
+interface PortalPageProps {
+  onNavigate?: (path: string) => void;
+  currentUrl?: string;
 }
 
-const GoogleBadgeIcon: React.FC = () => (
-  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
-    <path
-      fill="#4285F4"
-      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
-    />
-    <path
-      fill="#34A853"
-      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
-    />
-    <path
-      fill="#FBBC05"
-      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
-    />
-    <path
-      fill="#EA4335"
-      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
-    />
-  </svg>
-);
-
-export const PortalPage: React.FC = () => {
+export const PortalPage: React.FC<PortalPageProps> = ({onNavigate, currentUrl}) => {
+  const academyPortal = useAcademyPortal();
   const [portalStatus, setPortalStatus] = useState<PortalStatus>({
     adminConfigured: true,
     envPasscodeActive: false,
@@ -278,16 +254,22 @@ export const PortalPage: React.FC = () => {
   const [authMode, setAuthMode] = useState<AuthMode>('student-login');
   const [sessionToken, setSessionToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<PortalUser | null>(null);
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
-  const [authReady, setAuthReady] = useState(false);
 
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSuccess, setAuthSuccess] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
 
   // Student login state
   const [studentIdentifier, setStudentIdentifier] = useState('');
   const [studentPassword, setStudentPassword] = useState('');
+
+  // Student forgot / reset password state
+  const [forgotIdentifier, setForgotIdentifier] = useState('');
+  const [forgotStep, setForgotStep] = useState<'request' | 'reset'>('request');
+  const [resetCodeInput, setResetCodeInput] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
 
   // Student registration state
   const [regName, setRegName] = useState('');
@@ -299,10 +281,13 @@ export const PortalPage: React.FC = () => {
   const [regPassportPreview, setRegPassportPreview] = useState<string | null>(null);
   const [regHoneypot, setRegHoneypot] = useState('');
 
-  // Admin login / bootstrap state
+  // Admin login / signup / bootstrap state
   const [adminName, setAdminName] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
+  const [adminConfirmPassword, setAdminConfirmPassword] = useState('');
+  const [adminAuthCode, setAdminAuthCode] = useState('');
+  const [adminHoneypot, setAdminHoneypot] = useState('');
 
   // Authenticated Student Dashboard state
   const [studentTab, setStudentTab] = useState<StudentTab>('modules');
@@ -344,6 +329,12 @@ export const PortalPage: React.FC = () => {
     AssignmentSubmissionItem[]
   >([]);
   const [adminExamSubmissions, setAdminExamSubmissions] = useState<ExamSubmissionItem[]>([]);
+  const [allAdmins, setAllAdmins] = useState<AdminSummary[]>([]);
+  const [adminInvites, setAdminInvites] = useState<AdminInviteSummary[]>([]);
+  const [inviteLabel, setInviteLabel] = useState('');
+  const [createdInviteCode, setCreatedInviteCode] = useState<string | null>(null);
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [copiedInvite, setCopiedInvite] = useState(false);
   const [studentSearch, setStudentSearch] = useState('');
   const [logRoleFilter, setLogRoleFilter] = useState<'all' | 'student' | 'admin'>('all');
   const [adminActionMsg, setAdminActionMsg] = useState<string | null>(null);
@@ -361,13 +352,22 @@ export const PortalPage: React.FC = () => {
   // Admin password reset inline state
   const [resetTargetId, setResetTargetId] = useState<string | null>(null);
   const [resetPasswordValue, setResetPasswordValue] = useState('');
+  const [generatedStudentResetCode, setGeneratedStudentResetCode] = useState<{
+    studentRecordId: string;
+    studentId: string;
+    code: string;
+    expiresAt: string;
+  } | null>(null);
+  const [copiedStudentReset, setCopiedStudentReset] = useState(false);
 
   const loadPortalStatus = useCallback(async () => {
     try {
       const res = await fetch('/api/portal/status');
       if (res.ok) {
-        const data = (await res.json()) as PortalStatus;
-        setPortalStatus(data);
+        const data = await safeReadJson<PortalStatus>(res);
+        if (data) {
+          setPortalStatus(data);
+        }
       }
     } catch {
       // ignore transient network check
@@ -381,478 +381,43 @@ export const PortalPage: React.FC = () => {
   }, [loadPortalStatus]);
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
-      setFirebaseUser(fbUser);
-      setAuthReady(true);
-    });
-    return unsubscribe;
-  }, []);
+    if (typeof window === 'undefined') return;
+    const rawSearch =
+      currentUrl && currentUrl.includes('?')
+        ? currentUrl.slice(currentUrl.indexOf('?'))
+        : currentUrl
+          ? ''
+          : window.location.search;
+    const params = new URLSearchParams(rawSearch.split('#')[0]);
+    const modeParam = params.get('mode');
+    const trackParam = params.get('track');
+    if (modeParam === 'register') {
+      setAuthMode('student-register');
+      setAuthError(null);
+      setAuthSuccess(null);
+    } else if (modeParam === 'login') {
+      setAuthMode('student-login');
+      setAuthError(null);
+      setAuthSuccess(null);
+    } else if (modeParam === 'admin') {
+      setAuthMode('admin-login');
+      setAuthError(null);
+      setAuthSuccess(null);
+    }
+    if (
+      trackParam &&
+      (PORTAL_PROGRAMME_TRACKS as readonly string[]).includes(trackParam)
+    ) {
+      setRegTrack(trackParam);
+      if (!modeParam) {
+        setAuthMode('student-register');
+      }
+    }
+  }, [currentUrl]);
+
 
   // =========================================================================
-  // FIRESTORE LOADERS (GOOGLE SIGN-IN / SIGN-UP)
-  // =========================================================================
-
-  const writeFirestoreLoginLog = useCallback(
-    async (params: {
-      uid: string;
-      role: 'student' | 'admin';
-      identifier: string;
-      displayName: string;
-      event: string;
-      provider: 'google' | 'password';
-      success: boolean;
-    }) => {
-      const logId = buildSafeId('log');
-      const path = `loginLogs/${logId}`;
-      try {
-        await setDoc(doc(db, 'loginLogs', logId), {
-          uid: params.uid,
-          role: params.role,
-          identifier: params.identifier.slice(0, 200),
-          displayName: params.displayName.slice(0, 120) || 'UMBRA Portal User',
-          event: params.event.slice(0, 160),
-          provider: params.provider,
-          success: params.success,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
-    },
-    [],
-  );
-
-  const loadFirestoreStudentDashboard = useCallback(async (uid: string) => {
-    const stuPath = `students/${uid}`;
-    let stuSnap;
-    try {
-      stuSnap = await getDoc(doc(db, 'students', uid));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, stuPath);
-    }
-    if (!stuSnap?.exists()) return null;
-
-    const raw = stuSnap.data();
-    const track = String(raw.programmeTrack || PORTAL_PROGRAMME_TRACKS[0]);
-    const legacyBackfill = buildLegacyStudentBackfill(raw, track);
-    if (Object.keys(legacyBackfill).length > 0 && raw.status !== 'Completed') {
-      try {
-        await updateDoc(doc(db, 'students', uid), {
-          ...legacyBackfill,
-          lastLoginAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch {
-        // Non-blocking legacy schema migration; sign-in handler surfaces explicit errors if needed
-      }
-    }
-    const paymentStatus: PaymentStatus =
-      (raw.paymentStatus as PaymentStatus) || 'Pending Payment';
-
-    let modules: StudentModule[] = [];
-    if (paymentStatus === 'Paid') {
-      const modulesPath = `students/${uid}/modules`;
-      let modSnap;
-      try {
-        modSnap = await getDocs(
-          query(collection(db, 'students', uid, 'modules'), where('uid', '==', uid), limit(12)),
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.LIST, modulesPath);
-      }
-
-      modules = (modSnap?.docs || [])
-        .map((d) => {
-          const md = d.data();
-          return {
-            id: d.id,
-            weekNumber: typeof md.weekNumber === 'number' ? md.weekNumber : 1,
-            code: String(md.code || 'UMB-W1'),
-            title: String(md.title || ''),
-            status: (md.status as StudentModule['status']) || 'Not Started',
-            score: typeof md.score === 'number' ? md.score : null,
-            studentNote: typeof md.studentNote === 'string' ? md.studentNote : '',
-          };
-        })
-        .sort((a, b) => (a.weekNumber || 1) - (b.weekNumber || 1));
-
-      if (modules.length === 0) {
-        for (const week of PORTAL_FOUR_WEEK_CURRICULUM) {
-          const modId = `week-${week.weekNumber}`;
-          const title =
-            week.weekNumber === 2
-              ? `Week 2: ${track} — ${week.titleSuffix}`
-              : `Week ${week.weekNumber}: ${week.titleSuffix}`;
-          try {
-            await setDoc(doc(db, 'students', uid, 'modules', modId), {
-              studentDocId: uid,
-              uid,
-              weekNumber: week.weekNumber,
-              code: week.code,
-              title: title.slice(0, 160),
-              status: week.weekNumber === 1 ? 'In Progress' : 'Not Started',
-              score: null,
-              studentNote: '',
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-            modules.push({
-              id: modId,
-              weekNumber: week.weekNumber,
-              code: week.code,
-              title: title.slice(0, 160),
-              status: week.weekNumber === 1 ? 'In Progress' : 'Not Started',
-              score: null,
-              studentNote: '',
-            });
-          } catch {
-            // Non-blocking module seed
-          }
-        }
-      }
-    }
-
-    const logsPath = 'loginLogs';
-    let logsSnap;
-    try {
-      logsSnap = await getDocs(
-        query(collection(db, 'loginLogs'), where('uid', '==', uid), limit(30)),
-      );
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, logsPath);
-    }
-
-    const logs: LoginLogEntry[] = (logsSnap?.docs || [])
-      .map((d) => {
-        const ld = d.data();
-        return {
-          id: d.id,
-          timestamp: timestampToIso(ld.createdAt),
-          role: (ld.role as 'student' | 'admin') || 'student',
-          userId: String(ld.uid || uid),
-          identifier: String(ld.identifier || ''),
-          displayName: String(ld.displayName || ''),
-          event: String(ld.event || ''),
-          provider: String(ld.provider || 'google'),
-          success: Boolean(ld.success),
-          ipAddress: 'Google OAuth Session',
-        };
-      })
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
-    const profile: StudentProfile = {
-      id: stuSnap.id,
-      uid: String(raw.uid || uid),
-      studentId: String(raw.studentId || ''),
-      fullName: String(raw.fullName || ''),
-      email: String(raw.email || ''),
-      phone: String(raw.phone || ''),
-      programmeTrack: track,
-      cohort: String(raw.cohort || '2026 Cohort A'),
-      durationWeeks:
-        typeof raw.durationWeeks === 'number'
-          ? raw.durationWeeks
-          : getCourseDurationWeeks(track),
-      status: (raw.status as StudentProfile['status']) || 'Active',
-      clearanceStatus: (raw.clearanceStatus as StudentProfile['clearanceStatus']) || 'Pending Review',
-      attendancePercent: typeof raw.attendancePercent === 'number' ? raw.attendancePercent : 100,
-      authProvider: (raw.authProvider as 'google' | 'portal') || 'google',
-      certificateApproved: Boolean(raw.certificateApproved),
-      certificateNumber: typeof raw.certificateNumber === 'string' ? raw.certificateNumber : null,
-      certificateApprovedAt: raw.certificateApprovedAt ? timestampToIso(raw.certificateApprovedAt) : null,
-      certificateApprovedBy:
-        typeof raw.certificateApprovedBy === 'string' ? raw.certificateApprovedBy : null,
-      passportUrl: typeof raw.passportUrl === 'string' ? raw.passportUrl : null,
-      passportFilename: typeof raw.passportFilename === 'string' ? raw.passportFilename : null,
-      passportUploadedAt: raw.passportUploadedAt ? timestampToIso(raw.passportUploadedAt) : null,
-      courseFeeNaira:
-        typeof raw.courseFeeNaira === 'number' && raw.courseFeeNaira > 0
-          ? raw.courseFeeNaira
-          : getCourseFeeNaira(track),
-      paymentStatus,
-      paymentMethod: (raw.paymentMethod as PaymentMethod | null) ?? null,
-      paymentReference: typeof raw.paymentReference === 'string' ? raw.paymentReference : null,
-      paymentReceiptUrl: typeof raw.paymentReceiptUrl === 'string' ? raw.paymentReceiptUrl : null,
-      paymentReceiptName: typeof raw.paymentReceiptName === 'string' ? raw.paymentReceiptName : null,
-      paymentSubmittedAt: raw.paymentSubmittedAt ? timestampToIso(raw.paymentSubmittedAt) : null,
-      paymentVerifiedAt: raw.paymentVerifiedAt ? timestampToIso(raw.paymentVerifiedAt) : null,
-      paymentVerifiedBy: typeof raw.paymentVerifiedBy === 'string' ? raw.paymentVerifiedBy : null,
-      createdAt: timestampToIso(raw.createdAt),
-      lastLoginAt: timestampToIso(raw.lastLoginAt),
-      modules,
-      schedule: buildFourWeekSchedule(track),
-    };
-
-    const combinedAssignments: AcademyAssignmentItem[] = [];
-    try {
-      const asgSnap = await getDocs(
-        query(collection(db, 'academyAssignments'), where('published', '==', true), limit(50)),
-      );
-      for (const d of asgSnap.docs) {
-        const ad = d.data();
-        combinedAssignments.push({
-          id: d.id,
-          code: String(ad.code || ''),
-          weekNumber: typeof ad.weekNumber === 'number' ? ad.weekNumber : 1,
-          title: String(ad.title || ''),
-          description: String(ad.description || ''),
-          deliverables: String(ad.deliverables || ''),
-          dueLabel: String(ad.dueLabel || ''),
-          maxScore: typeof ad.maxScore === 'number' ? ad.maxScore : 100,
-          isCustom: true,
-        });
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'academyAssignments');
-    }
-
-    let asgSubs: AssignmentSubmissionItem[] = [];
-    try {
-      const asgSubSnap = await getDocs(
-        query(collection(db, 'assignmentSubmissions'), where('uid', '==', uid), limit(50)),
-      );
-      asgSubs = asgSubSnap.docs.map((d) => {
-        const sd = d.data();
-        return {
-          id: d.id,
-          studentDocId: String(sd.studentDocId || uid),
-          uid: String(sd.uid || uid),
-          studentIdCode: String(sd.studentIdCode || ''),
-          studentName: String(sd.studentName || ''),
-          assignmentCode: String(sd.assignmentCode || ''),
-          assignmentTitle: String(sd.assignmentTitle || ''),
-          weekNumber: typeof sd.weekNumber === 'number' ? sd.weekNumber : 1,
-          responseText: String(sd.responseText || ''),
-          attachmentName: typeof sd.attachmentName === 'string' ? sd.attachmentName : null,
-          attachmentUrl: typeof sd.attachmentUrl === 'string' ? sd.attachmentUrl : null,
-          status: (sd.status as 'Submitted' | 'Graded') || 'Submitted',
-          score: typeof sd.score === 'number' ? sd.score : null,
-          instructorFeedback: String(sd.instructorFeedback || ''),
-          submittedAt: timestampToIso(sd.submittedAt),
-          gradedAt: sd.gradedAt ? timestampToIso(sd.gradedAt) : null,
-          gradedBy: typeof sd.gradedBy === 'string' ? sd.gradedBy : null,
-        };
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'assignmentSubmissions');
-    }
-
-    let examSub: ExamSubmissionItem | null = null;
-    try {
-      const examSnap = await getDocs(
-        query(collection(db, 'examSubmissions'), where('uid', '==', uid), limit(5)),
-      );
-      const firstExam = examSnap.docs[0];
-      if (firstExam) {
-        const ed = firstExam.data();
-        examSub = {
-          id: firstExam.id,
-          studentDocId: String(ed.studentDocId || uid),
-          uid: String(ed.uid || uid),
-          studentIdCode: String(ed.studentIdCode || ''),
-          studentName: String(ed.studentName || ''),
-          examCode: String(ed.examCode || FINAL_EXAM_DETAILS.code),
-          examTitle: String(ed.examTitle || FINAL_EXAM_DETAILS.title),
-          answers: Array.isArray(ed.answers) ? ed.answers.map(String) : [],
-          writtenResponse: String(ed.writtenResponse || ''),
-          status: (ed.status as 'Submitted' | 'Graded') || 'Submitted',
-          objectiveScore: typeof ed.objectiveScore === 'number' ? ed.objectiveScore : null,
-          writtenScore: typeof ed.writtenScore === 'number' ? ed.writtenScore : null,
-          finalScore: typeof ed.finalScore === 'number' ? ed.finalScore : null,
-          passed: Boolean(ed.passed),
-          instructorFeedback: String(ed.instructorFeedback || ''),
-          submittedAt: timestampToIso(ed.submittedAt),
-          gradedAt: ed.gradedAt ? timestampToIso(ed.gradedAt) : null,
-          gradedBy: typeof ed.gradedBy === 'string' ? ed.gradedBy : null,
-        };
-      }
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'examSubmissions');
-    }
-
-    setStudentData(profile);
-    setStudentLogs(logs);
-    setCustomAssignments(combinedAssignments);
-    setStudentAssignmentSubmissions(asgSubs);
-    setStudentExamSubmission(examSub);
-    const drafts: Record<string, string> = {};
-    for (const m of profile.modules) {
-      drafts[m.id] = m.studentNote || '';
-    }
-    setNoteDrafts(drafts);
-    return profile;
-  }, []);
-
-  const loadFirestoreAdminOverview = useCallback(async () => {
-    let stuSnap;
-    try {
-      stuSnap = await getDocs(query(collection(db, 'students'), limit(100)));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'students');
-    }
-
-    const students: StudentProfile[] = (stuSnap?.docs || []).map((d) => {
-      const raw = d.data();
-      const track = String(raw.programmeTrack || PORTAL_PROGRAMME_TRACKS[0]);
-      return {
-        id: d.id,
-        uid: String(raw.uid || d.id),
-        studentId: String(raw.studentId || ''),
-        fullName: String(raw.fullName || ''),
-        email: String(raw.email || ''),
-        phone: String(raw.phone || ''),
-        programmeTrack: track,
-        cohort: String(raw.cohort || '2026 Cohort A'),
-        durationWeeks:
-          typeof raw.durationWeeks === 'number'
-            ? raw.durationWeeks
-            : getCourseDurationWeeks(track),
-        status: (raw.status as StudentProfile['status']) || 'Active',
-        clearanceStatus: (raw.clearanceStatus as StudentProfile['clearanceStatus']) || 'Verified',
-        attendancePercent: typeof raw.attendancePercent === 'number' ? raw.attendancePercent : 100,
-        authProvider: (raw.authProvider as 'google' | 'portal') || 'google',
-        certificateApproved: Boolean(raw.certificateApproved),
-        certificateNumber: typeof raw.certificateNumber === 'string' ? raw.certificateNumber : null,
-        certificateApprovedAt: raw.certificateApprovedAt ? timestampToIso(raw.certificateApprovedAt) : null,
-        certificateApprovedBy:
-          typeof raw.certificateApprovedBy === 'string' ? raw.certificateApprovedBy : null,
-        passportUrl: typeof raw.passportUrl === 'string' ? raw.passportUrl : null,
-        passportFilename: typeof raw.passportFilename === 'string' ? raw.passportFilename : null,
-        passportUploadedAt: raw.passportUploadedAt ? timestampToIso(raw.passportUploadedAt) : null,
-        courseFeeNaira:
-          typeof raw.courseFeeNaira === 'number' && raw.courseFeeNaira > 0
-            ? raw.courseFeeNaira
-            : getCourseFeeNaira(track),
-        paymentStatus: (raw.paymentStatus as PaymentStatus) || 'Pending Payment',
-        paymentMethod: (raw.paymentMethod as PaymentMethod | null) ?? null,
-        paymentReference: typeof raw.paymentReference === 'string' ? raw.paymentReference : null,
-        paymentReceiptUrl: typeof raw.paymentReceiptUrl === 'string' ? raw.paymentReceiptUrl : null,
-        paymentReceiptName:
-          typeof raw.paymentReceiptName === 'string' ? raw.paymentReceiptName : null,
-        paymentSubmittedAt: raw.paymentSubmittedAt ? timestampToIso(raw.paymentSubmittedAt) : null,
-        paymentVerifiedAt: raw.paymentVerifiedAt ? timestampToIso(raw.paymentVerifiedAt) : null,
-        paymentVerifiedBy: typeof raw.paymentVerifiedBy === 'string' ? raw.paymentVerifiedBy : null,
-        createdAt: timestampToIso(raw.createdAt),
-        lastLoginAt: timestampToIso(raw.lastLoginAt),
-        modules: [],
-        schedule: buildFourWeekSchedule(track),
-      };
-    });
-
-    let logsSnap;
-    try {
-      logsSnap = await getDocs(query(collection(db, 'loginLogs'), limit(100)));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'loginLogs');
-    }
-
-    const logs: LoginLogEntry[] = (logsSnap?.docs || [])
-      .map((d) => {
-        const ld = d.data();
-        return {
-          id: d.id,
-          timestamp: timestampToIso(ld.createdAt),
-          role: (ld.role as 'student' | 'admin') || 'student',
-          userId: String(ld.uid || ''),
-          identifier: String(ld.identifier || ''),
-          displayName: String(ld.displayName || ''),
-          event: String(ld.event || ''),
-          provider: String(ld.provider || 'google'),
-          success: Boolean(ld.success),
-          ipAddress: ld.provider === 'google' ? 'Google OAuth Session' : 'Portal Session',
-        };
-      })
-      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-
-    let customAsgs: AcademyAssignmentItem[] = [];
-    try {
-      const asgSnap = await getDocs(query(collection(db, 'academyAssignments'), limit(50)));
-      customAsgs = asgSnap.docs.map((d) => {
-        const ad = d.data();
-        return {
-          id: d.id,
-          code: String(ad.code || ''),
-          weekNumber: typeof ad.weekNumber === 'number' ? ad.weekNumber : 1,
-          title: String(ad.title || ''),
-          description: String(ad.description || ''),
-          deliverables: String(ad.deliverables || ''),
-          dueLabel: String(ad.dueLabel || ''),
-          maxScore: typeof ad.maxScore === 'number' ? ad.maxScore : 100,
-          isCustom: true,
-        };
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'academyAssignments');
-    }
-
-    let asgSubList: AssignmentSubmissionItem[] = [];
-    try {
-      const subSnap = await getDocs(query(collection(db, 'assignmentSubmissions'), limit(200)));
-      asgSubList = subSnap.docs.map((d) => {
-        const sd = d.data();
-        return {
-          id: d.id,
-          studentDocId: String(sd.studentDocId || ''),
-          uid: String(sd.uid || ''),
-          studentIdCode: String(sd.studentIdCode || ''),
-          studentName: String(sd.studentName || ''),
-          assignmentCode: String(sd.assignmentCode || ''),
-          assignmentTitle: String(sd.assignmentTitle || ''),
-          weekNumber: typeof sd.weekNumber === 'number' ? sd.weekNumber : 1,
-          responseText: String(sd.responseText || ''),
-          attachmentName: typeof sd.attachmentName === 'string' ? sd.attachmentName : null,
-          attachmentUrl: typeof sd.attachmentUrl === 'string' ? sd.attachmentUrl : null,
-          status: (sd.status as 'Submitted' | 'Graded') || 'Submitted',
-          score: typeof sd.score === 'number' ? sd.score : null,
-          instructorFeedback: String(sd.instructorFeedback || ''),
-          submittedAt: timestampToIso(sd.submittedAt),
-          gradedAt: sd.gradedAt ? timestampToIso(sd.gradedAt) : null,
-          gradedBy: typeof sd.gradedBy === 'string' ? sd.gradedBy : null,
-        };
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'assignmentSubmissions');
-    }
-
-    let examSubList: ExamSubmissionItem[] = [];
-    try {
-      const examSnap = await getDocs(query(collection(db, 'examSubmissions'), limit(200)));
-      examSubList = examSnap.docs.map((d) => {
-        const ed = d.data();
-        return {
-          id: d.id,
-          studentDocId: String(ed.studentDocId || ''),
-          uid: String(ed.uid || ''),
-          studentIdCode: String(ed.studentIdCode || ''),
-          studentName: String(ed.studentName || ''),
-          examCode: String(ed.examCode || FINAL_EXAM_DETAILS.code),
-          examTitle: String(ed.examTitle || FINAL_EXAM_DETAILS.title),
-          answers: Array.isArray(ed.answers) ? ed.answers.map(String) : [],
-          writtenResponse: String(ed.writtenResponse || ''),
-          status: (ed.status as 'Submitted' | 'Graded') || 'Submitted',
-          objectiveScore: typeof ed.objectiveScore === 'number' ? ed.objectiveScore : null,
-          writtenScore: typeof ed.writtenScore === 'number' ? ed.writtenScore : null,
-          finalScore: typeof ed.finalScore === 'number' ? ed.finalScore : null,
-          passed: Boolean(ed.passed),
-          instructorFeedback: String(ed.instructorFeedback || ''),
-          submittedAt: timestampToIso(ed.submittedAt),
-          gradedAt: ed.gradedAt ? timestampToIso(ed.gradedAt) : null,
-          gradedBy: typeof ed.gradedBy === 'string' ? ed.gradedBy : null,
-        };
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'examSubmissions');
-    }
-
-    setAllStudents(students);
-    setAllLogs(logs);
-    setCustomAssignments(customAsgs);
-    setAdminAssignmentSubmissions(asgSubList);
-    setAdminExamSubmissions(examSubList);
-  }, []);
-
-  // =========================================================================
-  // EXPRESS API LOADERS (EMAIL / STUDENT ID CREDENTIALS)
+  // ACADEMY API LOADERS (MONGODB / EXPRESS)
   // =========================================================================
 
   const fetchStudentDashboard = useCallback(async (token: string) => {
@@ -878,23 +443,29 @@ export const PortalPage: React.FC = () => {
       headers: {Authorization: `Bearer ${token}`},
     });
     if (!res.ok) return;
-    const data = await res.json();
+    const data = await safeReadJson<{
+      students?: StudentProfile[];
+      loginLogs?: LoginLogEntry[];
+      submissions?: SubmissionItem[];
+      customAssignments?: AcademyAssignmentItem[];
+      assignmentSubmissions?: AssignmentSubmissionItem[];
+      examSubmissions?: ExamSubmissionItem[];
+      admins?: AdminSummary[];
+      adminInvites?: AdminInviteSummary[];
+    }>(res);
+    if (!data) return;
     setAllStudents(data.students || []);
     setAllLogs(data.loginLogs || []);
     setAllSubmissions(data.submissions || []);
     setCustomAssignments(data.customAssignments || []);
     setAdminAssignmentSubmissions(data.assignmentSubmissions || []);
     setAdminExamSubmissions(data.examSubmissions || []);
+    setAllAdmins(data.admins || []);
+    setAdminInvites(data.adminInvites || []);
   }, []);
 
   const handleSignOut = async () => {
-    if (firebaseUser) {
-      try {
-        await firebaseSignOut(auth);
-      } catch {
-        // ignore Firebase signOut failure on disconnect
-      }
-    }
+    await firebaseSignOut(auth).catch(() => undefined);
     setSessionToken(null);
     setCurrentUser(null);
     setStudentData(null);
@@ -907,6 +478,9 @@ export const PortalPage: React.FC = () => {
     setAllSubmissions([]);
     setAdminAssignmentSubmissions([]);
     setAdminExamSubmissions([]);
+    setAllAdmins([]);
+    setAdminInvites([]);
+    setCreatedInviteCode(null);
     setAuthMode('student-login');
     setAuthError(null);
     setAuthSuccess(null);
@@ -917,223 +491,106 @@ export const PortalPage: React.FC = () => {
   };
 
   // =========================================================================
-  // GOOGLE SIGN-IN & SIGN-UP HANDLERS
+  // GOOGLE SIGN-IN & SIGN-UP HANDLERS (verified server-side; MongoDB-backed)
   // =========================================================================
 
-  const handleGoogleStudentAuth = async (intent: 'login' | 'signup') => {
+  const handleGoogleAuth = async (role: 'student' | 'admin', intent: 'login' | 'signup') => {
     setAuthError(null);
     setAuthSuccess(null);
-    setAuthBusy(true);
 
-    try {
-      const credential = await signInWithPopup(auth, googleProvider);
-      const fbUser = credential.user;
-      if (!fbUser.emailVerified) {
-        await firebaseSignOut(auth);
-        setAuthError('Your Google account email must be verified before accessing the portal.');
-        return;
-      }
-
-      const uid = fbUser.uid;
-      const cleanName = (fbUser.displayName || regName || 'UMBRA Student').trim().slice(0, 120);
-      const safeName = cleanName.length >= 2 ? cleanName : 'UMBRA Student';
-      const email = (fbUser.email || '').trim().toLowerCase().slice(0, 160);
-      const phone = (regPhone.trim() || fbUser.phoneNumber || 'Provided via Google').slice(0, 32);
-      const track = (regTrack || PORTAL_PROGRAMME_TRACKS[0]).slice(0, 120);
-
-      let existingSnap;
-      try {
-        existingSnap = await getDoc(doc(db, 'students', uid));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `students/${uid}`);
-      }
-
-      let studentIdCode = '';
-      if (!existingSnap?.exists()) {
-        studentIdCode = `UMB-STU-2026-${uid.slice(0, 6).toUpperCase()}`;
-        try {
-          await setDoc(doc(db, 'students', uid), {
-            uid,
-            studentId: studentIdCode,
-            fullName: safeName,
-            email,
-            phone,
-            programmeTrack: track,
-            cohort: '2026 Cohort A',
-            durationWeeks: getCourseDurationWeeks(track),
-            status: 'Active',
-            clearanceStatus: 'Pending Review',
-            attendancePercent: 100,
-            authProvider: 'google',
-            certificateApproved: false,
-            certificateNumber: null,
-            certificateApprovedAt: null,
-            certificateApprovedBy: null,
-            passportUrl: null,
-            passportFilename: null,
-            passportUploadedAt: null,
-            courseFeeNaira: getCourseFeeNaira(track),
-            paymentStatus: 'Pending Payment',
-            paymentMethod: null,
-            paymentReference: null,
-            paymentReceiptUrl: null,
-            paymentReceiptName: null,
-            paymentSubmittedAt: null,
-            paymentVerifiedAt: null,
-            paymentVerifiedBy: null,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-            lastLoginAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `students/${uid}`);
-        }
-
-        await writeFirestoreLoginLog({
-          uid,
-          role: 'student',
-          identifier: `${studentIdCode} (${email})`,
-          displayName: safeName,
-          event:
-            intent === 'signup'
-              ? `Student Signed Up with Google (${getCourseDurationLabel(track)})`
-              : 'Student First Sign-In & Auto-Enrolled with Google',
-          provider: 'google',
-          success: true,
-        });
-      } else {
-        const data = existingSnap.data();
-        const existingTrack = String(data.programmeTrack || track);
-        studentIdCode = String(data.studentId || `UMB-STU-2026-${uid.slice(0, 6).toUpperCase()}`);
-        if (data.status !== 'Completed') {
-          const legacyBackfill = buildLegacyStudentBackfill(data, existingTrack);
-          try {
-            await updateDoc(doc(db, 'students', uid), {
-              ...legacyBackfill,
-              lastLoginAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          } catch (err) {
-            handleFirestoreError(err, OperationType.UPDATE, `students/${uid}`);
-          }
-        }
-
-        await writeFirestoreLoginLog({
-          uid,
-          role: 'student',
-          identifier: `${studentIdCode} (${email})`,
-          displayName: String(data.fullName || safeName),
-          event: 'Student Signed In with Google',
-          provider: 'google',
-          success: true,
-        });
-      }
-
-      const loaded = await loadFirestoreStudentDashboard(uid);
-      setSessionToken('firebase-google-session');
-      setCurrentUser({
-        id: uid,
-        role: 'student',
-        studentId: loaded?.studentId || studentIdCode,
-        fullName: loaded?.fullName || safeName,
-        email,
-        backend: 'firebase',
-      });
-    } catch (err: unknown) {
-      const code = (err as {code?: string})?.code;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError('Google sign-in popup was closed before completion.');
-      } else if (err instanceof Error) {
-        setAuthError(err.message);
-      } else {
-        setAuthError('Unable to sign in with Google.');
-      }
-    } finally {
-      setAuthBusy(false);
+    if (
+      role === 'admin' &&
+      intent === 'signup' &&
+      (portalStatus.adminConfigured || portalStatus.envPasscodeActive) &&
+      !adminAuthCode.trim()
+    ) {
+      setAuthError(
+        'Enter your Authorization or One-Time Invite Code below before continuing with Google.',
+      );
+      return;
     }
-  };
 
-  const handleGoogleAdminAuth = async () => {
-    setAuthError(null);
-    setAuthSuccess(null);
+    setGoogleBusy(true);
     setAuthBusy(true);
 
     try {
       const credential = await signInWithPopup(auth, googleProvider);
-      const fbUser = credential.user;
-      const email = (fbUser.email || '').trim().toLowerCase();
+      const idToken = await credential.user.getIdToken(true);
 
-      if (!fbUser.emailVerified) {
-        await firebaseSignOut(auth);
-        setAuthError('Administrator Google account email must be verified.');
+      const res = await fetch('/api/portal/google-auth', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          idToken,
+          role,
+          intent,
+          programmeTrack: role === 'student' && intent === 'signup' ? regTrack : undefined,
+          authorizationCode:
+            role === 'admin' && intent === 'signup' ? adminAuthCode.trim() : undefined,
+        }),
+      });
+
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Unable to complete Google sign-in. Please try again.');
         return;
       }
 
-      const uid = fbUser.uid;
-      let adminDocExists = false;
-      try {
-        const adminSnap = await getDoc(doc(db, 'admins', uid));
-        adminDocExists = adminSnap.exists();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.GET, `admins/${uid}`);
-      }
+      setStudentPassword('');
+      setAdminPassword('');
+      setAdminConfirmPassword('');
+      setAdminAuthCode('');
 
-      const isAuthorizedAdmin = adminDocExists || email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-      if (!isAuthorizedAdmin) {
-        await firebaseSignOut(auth);
+      if (data.user.role === 'admin') {
+        academyPortal.setAdminSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchAdminOverview(data.token);
+        void loadPortalStatus();
+        if (onNavigate) {
+          onNavigate('/training-academy/admin');
+          return;
+        }
+        setSessionToken(data.token);
+        setCurrentUser({...data.user, backend: 'express'});
+        await fetchAdminOverview(data.token);
+      } else {
+        academyPortal.setStudentSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchStudentDashboard(data.token);
+        if (onNavigate) {
+          onNavigate('/training-academy/dashboard');
+          return;
+        }
+        setSessionToken(data.token);
+        setCurrentUser({...data.user, backend: 'express'});
+        await fetchStudentDashboard(data.token);
+      }
+      void loadPortalStatus();
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as {code?: unknown}).code) : '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setAuthError('Google sign-in popup was closed before completing authentication.');
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('Your browser blocked the Google sign-in popup. Please allow popups and try again.');
+      } else if (code === 'auth/unauthorized-domain') {
         setAuthError(
-          `The Google account (${email}) is not authorized for Administrator access. Use Student Sign-In instead.`,
+          'This domain is not yet authorized for Google sign-in. Add it in Firebase Authentication authorized domains.',
         );
-        return;
-      }
-
-      const safeName = (fbUser.displayName || 'UMBRA Portal Administrator').trim().slice(0, 120);
-      if (!adminDocExists && email === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
-        try {
-          await setDoc(doc(db, 'admins', uid), {
-            uid,
-            email: email.slice(0, 160),
-            fullName: safeName.length >= 2 ? safeName : 'Portal Administrator',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `admins/${uid}`);
-        }
-      }
-
-      await writeFirestoreLoginLog({
-        uid,
-        role: 'admin',
-        identifier: email,
-        displayName: safeName,
-        event: 'Admin Signed In with Google',
-        provider: 'google',
-        success: true,
-      });
-
-      await loadFirestoreAdminOverview();
-      setSessionToken('firebase-google-admin');
-      setCurrentUser({
-        id: uid,
-        role: 'admin',
-        fullName: safeName,
-        email,
-        backend: 'firebase',
-      });
-    } catch (err: unknown) {
-      const code = (err as {code?: string})?.code;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError('Google administrator sign-in popup was closed before completion.');
-      } else if (err instanceof Error) {
-        setAuthError(err.message);
       } else {
-        setAuthError('Unable to complete Google administrator sign-in.');
+        setAuthError('Unable to complete Google sign-in right now. Please try again.');
       }
     } finally {
+      await firebaseSignOut(auth).catch(() => undefined);
+      setGoogleBusy(false);
       setAuthBusy(false);
     }
   };
+
+
 
   // =========================================================================
   // EXPRESS CREDENTIAL AUTH HANDLERS
@@ -1155,13 +612,23 @@ export const PortalPage: React.FC = () => {
           password: studentPassword,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Unable to sign in.');
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Unable to sign in. Please check your credentials and try again.');
       } else {
+        setStudentPassword('');
+        academyPortal.setStudentSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchStudentDashboard(data.token);
+        if (onNavigate) {
+          onNavigate('/training-academy/dashboard');
+          return;
+        }
         setSessionToken(data.token);
         setCurrentUser({...data.user, backend: 'express'});
-        setStudentPassword('');
         await fetchStudentDashboard(data.token);
       }
     } catch {
@@ -1197,19 +664,29 @@ export const PortalPage: React.FC = () => {
         method: 'POST',
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Unable to register student account.');
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Unable to register student account.');
       } else {
-        setSessionToken(data.token);
-        setCurrentUser({...data.user, backend: 'express'});
         setRegName('');
         setRegEmail('');
         setRegPhone('');
         setRegPassword('');
         setRegPassportFile(null);
-        await fetchStudentDashboard(data.token);
+        academyPortal.setStudentSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchStudentDashboard(data.token);
         void loadPortalStatus();
+        if (onNavigate) {
+          onNavigate('/training-academy/dashboard');
+          return;
+        }
+        setSessionToken(data.token);
+        setCurrentUser({...data.user, backend: 'express'});
+        await fetchStudentDashboard(data.token);
       }
     } catch {
       setAuthError('Network error during registration.');
@@ -1238,30 +715,7 @@ export const PortalPage: React.FC = () => {
         return {ok: false, message: data.error || 'Unable to upload passport photograph.'};
       }
 
-      if (currentUser.backend === 'firebase') {
-        const snap = await getDoc(doc(db, 'students', currentUser.id));
-        if (snap.exists()) {
-          const raw = snap.data();
-          const backfill = buildLegacyStudentBackfill(
-            raw,
-            String(raw.programmeTrack || PORTAL_PROGRAMME_TRACKS[0]),
-          );
-          if (Object.keys(backfill).length > 0) {
-            await updateDoc(doc(db, 'students', currentUser.id), {
-              ...backfill,
-              lastLoginAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-        await updateDoc(doc(db, 'students', currentUser.id), {
-          passportUrl: String(data.passportUrl).slice(0, 300),
-          passportFilename: String(data.passportFilename || file.name).slice(0, 140),
-          passportUploadedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        await loadFirestoreStudentDashboard(currentUser.id);
-      } else if (data.student) {
+      if (data.student) {
         setStudentData(data.student);
       }
 
@@ -1297,47 +751,7 @@ export const PortalPage: React.FC = () => {
         return {ok: false, message: data.error || 'Unable to submit payment proof.'};
       }
 
-      if (currentUser.backend === 'firebase') {
-        const snap = await getDoc(doc(db, 'students', currentUser.id));
-        if (snap.exists()) {
-          const raw = snap.data();
-          const backfill = buildLegacyStudentBackfill(
-            raw,
-            String(raw.programmeTrack || PORTAL_PROGRAMME_TRACKS[0]),
-          );
-          if (Object.keys(backfill).length > 0) {
-            await updateDoc(doc(db, 'students', currentUser.id), {
-              ...backfill,
-              lastLoginAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-        const patch: Record<string, unknown> = {
-          paymentStatus: 'Pending Verification',
-          paymentMethod: params.paymentMethod,
-          paymentReference: params.paymentReference.slice(0, 120),
-          paymentSubmittedAt: serverTimestamp(),
-          paymentVerifiedAt: null,
-          paymentVerifiedBy: null,
-          updatedAt: serverTimestamp(),
-        };
-        if (typeof data.paymentReceiptUrl === 'string' && data.paymentReceiptUrl) {
-          patch.paymentReceiptUrl = data.paymentReceiptUrl.slice(0, 300);
-          patch.paymentReceiptName = String(data.paymentReceiptName || 'receipt').slice(0, 180);
-        }
-        await updateDoc(doc(db, 'students', currentUser.id), patch);
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'student',
-          identifier: `${studentData?.studentId || ''} (${currentUser.email})`,
-          displayName: currentUser.fullName,
-          event: `Submitted Tuition Payment Proof (${params.paymentMethod} · Ref: ${params.paymentReference})`,
-          provider: 'google',
-          success: true,
-        });
-        await loadFirestoreStudentDashboard(currentUser.id);
-      } else if (data.student) {
+      if (data.student) {
         setStudentData(data.student);
       }
 
@@ -1396,18 +810,96 @@ export const PortalPage: React.FC = () => {
           password: adminPassword,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Unable to complete administrator setup.');
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Unable to complete administrator setup.');
       } else {
+        setAdminPassword('');
+        setAdminConfirmPassword('');
+        setAdminAuthCode('');
+        academyPortal.setAdminSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchAdminOverview(data.token);
+        void loadPortalStatus();
+        if (onNavigate) {
+          onNavigate('/training-academy/admin');
+          return;
+        }
         setSessionToken(data.token);
         setCurrentUser({...data.user, backend: 'express'});
-        setAdminPassword('');
         await fetchAdminOverview(data.token);
-        void loadPortalStatus();
       }
     } catch {
       setAuthError('Network error during administrator setup.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleAdminRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthSuccess(null);
+
+    if (adminPassword.length < 8) {
+      setAuthError('Administrator password must be at least 8 characters.');
+      return;
+    }
+    if (adminPassword !== adminConfirmPassword) {
+      setAuthError('Passwords do not match. Please re-enter them.');
+      return;
+    }
+    const needsAuthCode = portalStatus.adminConfigured || portalStatus.envPasscodeActive;
+    if (needsAuthCode && !adminAuthCode.trim()) {
+      setAuthError(
+        'Please enter your administrator authorization code or one-time invite code.',
+      );
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/portal/admin/register', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          fullName: adminName,
+          email: adminEmail,
+          password: adminPassword,
+          confirmPassword: adminConfirmPassword,
+          authorizationCode: adminAuthCode,
+          website_honeypot: adminHoneypot,
+        }),
+      });
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Unable to create administrator account.');
+      } else {
+        setAdminName('');
+        setAdminEmail('');
+        setAdminPassword('');
+        setAdminConfirmPassword('');
+        setAdminAuthCode('');
+        academyPortal.setAdminSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchAdminOverview(data.token);
+        void loadPortalStatus();
+        if (onNavigate) {
+          onNavigate('/training-academy/admin');
+          return;
+        }
+        setSessionToken(data.token);
+        setCurrentUser({...data.user, backend: 'express'});
+        await fetchAdminOverview(data.token);
+      }
+    } catch {
+      setAuthError('Network error during administrator sign-up.');
     } finally {
       setAuthBusy(false);
     }
@@ -1429,19 +921,68 @@ export const PortalPage: React.FC = () => {
           password: adminPassword,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setAuthError(data.error || 'Invalid administrator credentials.');
+      const data = await safeReadJson<{
+        error?: string;
+        token?: string;
+        user?: Omit<PortalUser, 'backend'>;
+      }>(res);
+      if (!res.ok || !data?.token || !data?.user) {
+        setAuthError(data?.error || 'Invalid administrator credentials.');
       } else {
+        setAdminPassword('');
+        academyPortal.setAdminSession(data.token, {...data.user, backend: 'express'});
+        await academyPortal.fetchAdminOverview(data.token);
+        if (onNavigate) {
+          onNavigate('/training-academy/admin');
+          return;
+        }
         setSessionToken(data.token);
         setCurrentUser({...data.user, backend: 'express'});
-        setAdminPassword('');
         await fetchAdminOverview(data.token);
       }
     } catch {
       setAuthError('Network error during administrator sign-in.');
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleGenerateAdminInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sessionToken || currentUser?.backend !== 'express') return;
+    setAdminActionErr(null);
+    setAdminActionMsg(null);
+    setCreatedInviteCode(null);
+    setCopiedInvite(false);
+    setCreatingInvite(true);
+    try {
+      const res = await fetch('/api/portal/admin/invites', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({label: inviteLabel.trim() || 'New Administrator Invite'}),
+      });
+      const data = await safeReadJson<{
+        error?: string;
+        inviteCode?: string;
+        invite?: AdminInviteSummary;
+      }>(res);
+      if (!res.ok || !data?.inviteCode) {
+        setAdminActionErr(data?.error || 'Unable to generate invite code.');
+      } else {
+        setCreatedInviteCode(data.inviteCode);
+        setInviteLabel('');
+        setAdminActionMsg(
+          'One-time admin invite code generated (valid for 7 days). Copy and share it securely now.',
+        );
+        await fetchAdminOverview(sessionToken);
+      }
+    } catch {
+      setAdminActionErr('Network error while generating invite code.');
+    } finally {
+      setCreatingInvite(false);
     }
   };
 
@@ -1457,21 +998,6 @@ export const PortalPage: React.FC = () => {
     if (!sessionToken || !currentUser) return;
     setStudentActionMsg(null);
 
-    if (currentUser.backend === 'firebase') {
-      const modPath = `students/${currentUser.id}/modules/${moduleId}`;
-      try {
-        await updateDoc(doc(db, 'students', currentUser.id, 'modules', moduleId), {
-          status,
-          studentNote: (studentNote ?? '').slice(0, 500),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, modPath);
-      }
-      await loadFirestoreStudentDashboard(currentUser.id);
-      setStudentActionMsg('Week progress saved to portal.');
-      return;
-    }
 
     const res = await fetch(`/api/portal/student/modules/${encodeURIComponent(moduleId)}`, {
       method: 'PATCH',
@@ -1496,73 +1022,6 @@ export const PortalPage: React.FC = () => {
     setCreatingStudent(true);
 
     try {
-      if (currentUser.backend === 'firebase') {
-        const cleanDocId = buildSafeId('stu');
-        const seqCode = `UMB-STU-2026-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-        const safeName = newStuName.trim().slice(0, 120);
-        const safeEmail = newStuEmail.trim().toLowerCase().slice(0, 160);
-        const safePhone = newStuPhone.trim().slice(0, 32);
-        const safeTrack = newStuTrack.trim().slice(0, 120);
-        const safeCohort = (newStuCohort.trim() || '2026 Cohort A').slice(0, 80);
-
-        try {
-          await setDoc(doc(db, 'students', cleanDocId), {
-            uid: cleanDocId,
-            studentId: seqCode,
-            fullName: safeName,
-            email: safeEmail,
-            phone: safePhone,
-            programmeTrack: safeTrack,
-            cohort: safeCohort,
-            durationWeeks: getCourseDurationWeeks(safeTrack),
-            status: 'Active',
-            clearanceStatus: 'Pending Review',
-            attendancePercent: 100,
-            authProvider: 'portal',
-            certificateApproved: false,
-            certificateNumber: null,
-            certificateApprovedAt: null,
-            certificateApprovedBy: null,
-            passportUrl: null,
-            passportFilename: null,
-            passportUploadedAt: null,
-            courseFeeNaira: getCourseFeeNaira(safeTrack),
-            paymentStatus: 'Pending Payment',
-            paymentMethod: null,
-            paymentReference: null,
-            paymentReceiptUrl: null,
-            paymentReceiptName: null,
-            paymentSubmittedAt: null,
-            paymentVerifiedAt: null,
-            paymentVerifiedBy: null,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-            lastLoginAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `students/${cleanDocId}`);
-        }
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event: `Enrolled Student (${seqCode} — ${safeEmail})`,
-          provider: 'google',
-          success: true,
-        });
-
-        setAdminActionMsg(
-          `Student enrolled (${getCourseDurationLabel(safeTrack)}): ${safeName} — Student ID: ${seqCode} · Email: ${safeEmail}`,
-        );
-        setNewStuName('');
-        setNewStuEmail('');
-        setNewStuPhone('');
-        setNewStuPassword('');
-        await loadFirestoreAdminOverview();
-        return;
-      }
 
       const res = await fetch('/api/portal/admin/students', {
         method: 'POST',
@@ -1607,113 +1066,6 @@ export const PortalPage: React.FC = () => {
     setAdminActionMsg(null);
     setAdminActionErr(null);
 
-    if (currentUser.backend === 'firebase') {
-      const stuPath = `students/${studentRecordId}`;
-      const targetStu = allStudents.find((s) => s.id === studentRecordId);
-      const allowedPatch: Record<string, unknown> = {updatedAt: serverTimestamp()};
-
-      if (typeof payload.status === 'string') allowedPatch.status = payload.status;
-      if (typeof payload.clearanceStatus === 'string') {
-        allowedPatch.clearanceStatus = payload.clearanceStatus;
-      }
-      if (typeof payload.attendancePercent === 'number') {
-        allowedPatch.attendancePercent = payload.attendancePercent;
-      }
-      if (typeof payload.paymentStatus === 'string') {
-        allowedPatch.paymentStatus = payload.paymentStatus;
-        if (payload.paymentStatus === 'Paid' || payload.paymentStatus === 'Rejected') {
-          allowedPatch.paymentVerifiedAt = serverTimestamp();
-          allowedPatch.paymentVerifiedBy = (currentUser.fullName || currentUser.email).slice(0, 120);
-          if (payload.paymentStatus === 'Paid' && targetStu?.clearanceStatus === 'Pending Review') {
-            allowedPatch.clearanceStatus = 'Verified';
-          }
-        } else if (payload.paymentStatus === 'Pending Payment') {
-          allowedPatch.paymentVerifiedAt = null;
-          allowedPatch.paymentVerifiedBy = null;
-        }
-      }
-      if (payload.certificateApproved === true) {
-        if (!targetStu || targetStu.paymentStatus !== 'Paid') {
-          setAdminActionErr(
-            'Certificate can only be approved after course tuition payment is verified as Paid.',
-          );
-          return;
-        }
-        if (targetStu.status !== 'Completed' && payload.status !== 'Completed') {
-          setAdminActionErr(
-            'Certificate can only be approved after the student status is set to Completed.',
-          );
-          return;
-        }
-        const suffix =
-          targetStu.studentId.split('-').pop() ||
-          Math.random().toString(36).slice(2, 6).toUpperCase();
-        const certCode = targetStu.certificateNumber || `UMB-CERT-2026-${suffix}`;
-        allowedPatch.status = 'Completed';
-        allowedPatch.certificateApproved = true;
-        allowedPatch.certificateNumber = certCode;
-        allowedPatch.certificateApprovedAt = serverTimestamp();
-        allowedPatch.certificateApprovedBy = (currentUser.fullName || currentUser.email).slice(0, 120);
-      } else if (payload.certificateApproved === false) {
-        allowedPatch.certificateApproved = false;
-        allowedPatch.certificateNumber = null;
-        allowedPatch.certificateApprovedAt = null;
-        allowedPatch.certificateApprovedBy = null;
-      }
-
-      try {
-        const existingStuSnap = await getDoc(doc(db, 'students', studentRecordId));
-        const legacyBackfill = existingStuSnap.exists()
-          ? buildLegacyStudentBackfill(
-              existingStuSnap.data(),
-              String(existingStuSnap.data().programmeTrack || PORTAL_PROGRAMME_TRACKS[0]),
-            )
-          : {};
-        await updateDoc(doc(db, 'students', studentRecordId), {
-          ...legacyBackfill,
-          ...allowedPatch,
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, stuPath);
-      }
-
-      if (typeof payload.paymentStatus === 'string' && targetStu) {
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event: `Set Payment Status "${payload.paymentStatus}" for ${targetStu.studentId}`,
-          provider: 'google',
-          success: true,
-        });
-      }
-
-      if (typeof payload.certificateApproved === 'boolean' && targetStu) {
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event:
-            payload.certificateApproved === true
-              ? `Approved Certificate (${String(allowedPatch.certificateNumber)}) for ${targetStu.studentId}`
-              : `Revoked Certificate Approval for ${targetStu.studentId}`,
-          provider: 'google',
-          success: true,
-        });
-      }
-
-      setAdminActionMsg(
-        typeof payload.paymentStatus === 'string'
-          ? `Updated tuition payment status to "${payload.paymentStatus}" for ${targetStu?.studentId || 'student'}.`
-          : payload.certificateApproved === true
-            ? `Approved completion certificate for ${targetStu?.studentId || 'student'}.`
-            : 'Updated student record in Firestore.',
-      );
-      await loadFirestoreAdminOverview();
-      return;
-    }
 
     const res = await fetch(`/api/portal/admin/students/${encodeURIComponent(studentRecordId)}`, {
       method: 'PATCH',
@@ -1730,7 +1082,124 @@ export const PortalPage: React.FC = () => {
       setAdminActionMsg(`Updated record for ${data.student.studentId}.`);
       setResetTargetId(null);
       setResetPasswordValue('');
+      setGeneratedStudentResetCode(null);
       await fetchAdminOverview(sessionToken);
+    }
+  };
+
+  const handleGenerateStudentResetCode = async (studentRecordId: string) => {
+    if (!sessionToken || !currentUser) return;
+    setAdminActionMsg(null);
+    setAdminActionErr(null);
+    setCopiedStudentReset(false);
+    try {
+      const res = await fetch(
+        `/api/portal/admin/students/${encodeURIComponent(studentRecordId)}/reset-code`,
+        {
+          method: 'POST',
+          headers: {Authorization: `Bearer ${sessionToken}`},
+        },
+      );
+      const data = await safeReadJson<{
+        error?: string;
+        resetCode?: string;
+        expiresAt?: string;
+        studentId?: string;
+      }>(res);
+      if (!res.ok || !data?.resetCode) {
+        setAdminActionErr(data?.error || 'Unable to generate reset code.');
+        return;
+      }
+      setGeneratedStudentResetCode({
+        studentRecordId,
+        studentId: data.studentId || '',
+        code: data.resetCode,
+        expiresAt: data.expiresAt || '',
+      });
+      setAdminActionMsg(
+        `Generated a 30-minute one-time reset code for ${data.studentId || 'student'}. Share it securely.`,
+      );
+      await fetchAdminOverview(sessionToken);
+    } catch {
+      setAdminActionErr('Network error while generating student reset code.');
+    }
+  };
+
+  const handleStudentForgotPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthSuccess(null);
+    if (!forgotIdentifier.trim()) {
+      setAuthError('Please enter your Student ID or registered email address.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/portal/student/forgot-password', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({identifier: forgotIdentifier.trim()}),
+      });
+      const data = await safeReadJson<{error?: string; message?: string}>(res);
+      if (!res.ok) {
+        setAuthError(data?.error || 'Unable to submit password reset request.');
+        return;
+      }
+      setAuthSuccess(
+        data?.message ||
+          'If an account matches that Student ID or email, a reset request has been logged for the Academy Administrator.',
+      );
+      setForgotStep('reset');
+    } catch {
+      setAuthError('Network error while submitting password reset request.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleStudentResetWithCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthSuccess(null);
+    if (resetNewPassword.length < 8) {
+      setAuthError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setAuthError('Passwords do not match. Please re-enter them.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const res = await fetch('/api/portal/student/reset-password', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          identifier: forgotIdentifier.trim(),
+          resetCode: resetCodeInput.trim(),
+          newPassword: resetNewPassword,
+          confirmPassword: resetConfirmPassword,
+        }),
+      });
+      const data = await safeReadJson<{error?: string; message?: string}>(res);
+      if (!res.ok) {
+        setAuthError(data?.error || 'Unable to reset password. Check your code and try again.');
+        return;
+      }
+      setStudentIdentifier(forgotIdentifier.trim());
+      setStudentPassword('');
+      setResetCodeInput('');
+      setResetNewPassword('');
+      setResetConfirmPassword('');
+      setForgotStep('request');
+      setAuthMode('student-login');
+      setAuthSuccess(
+        data?.message || 'Your password has been updated. Please sign in with your new password.',
+      );
+    } catch {
+      setAuthError('Network error while resetting password.');
+    } finally {
+      setAuthBusy(false);
     }
   };
 
@@ -1745,77 +1214,6 @@ export const PortalPage: React.FC = () => {
       return {ok: false, message: 'Session expired. Please sign in again.'};
     }
 
-    if (currentUser.backend === 'firebase') {
-      const subId = `${currentUser.id}__${params.assignment.code}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const existingSub = studentAssignmentSubmissions.find(
-        (s) => s.assignmentCode === params.assignment.code,
-      );
-      if (existingSub?.status === 'Graded') {
-        return {ok: false, message: 'This assignment has already been graded and locked.'};
-      }
-
-      const cleanUrl = params.attachmentUrl.trim();
-      const safeUrl = cleanUrl && cleanUrl.startsWith('https://') ? cleanUrl.slice(0, 500) : null;
-      const safeDocName = params.attachmentName.trim()
-        ? params.attachmentName.trim().slice(0, 180)
-        : null;
-
-      try {
-        if (existingSub) {
-          await updateDoc(doc(db, 'assignmentSubmissions', subId), {
-            responseText: params.responseText.slice(0, 5000),
-            attachmentName: safeDocName,
-            attachmentUrl: safeUrl,
-            submittedAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          await setDoc(doc(db, 'assignmentSubmissions', subId), {
-            studentDocId: currentUser.id,
-            uid: currentUser.id,
-            studentIdCode: studentData.studentId.slice(0, 40),
-            studentName: studentData.fullName.slice(0, 120),
-            assignmentCode: params.assignment.code.slice(0, 32),
-            assignmentTitle: params.assignment.title.slice(0, 160),
-            weekNumber: params.assignment.weekNumber,
-            responseText: params.responseText.slice(0, 5000),
-            attachmentName: safeDocName,
-            attachmentUrl: safeUrl,
-            status: 'Submitted',
-            score: null,
-            instructorFeedback: '',
-            submittedAt: serverTimestamp(),
-            gradedAt: null,
-            gradedBy: null,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'student',
-          identifier: `${studentData.studentId} (${studentData.email})`,
-          displayName: studentData.fullName,
-          event: `Submitted Assignment ${params.assignment.code} (Week ${params.assignment.weekNumber})`,
-          provider: 'google',
-          success: true,
-        });
-
-        await loadFirestoreStudentDashboard(currentUser.id);
-        return {
-          ok: true,
-          message: `Assignment ${params.assignment.code} submitted successfully to your Training Academy dossier.`,
-        };
-      } catch (err) {
-        handleFirestoreError(
-          err,
-          existingSub ? OperationType.UPDATE : OperationType.CREATE,
-          `assignmentSubmissions/${subId}`,
-        );
-        return {ok: false, message: 'Unable to submit assignment to Firestore.'};
-      }
-    }
 
     const formData = new FormData();
     formData.append('assignmentCode', params.assignment.code);
@@ -1860,51 +1258,6 @@ export const PortalPage: React.FC = () => {
       return {ok: false, message: 'Session expired. Please sign in again.'};
     }
 
-    if (currentUser.backend === 'firebase') {
-      const examDocId = `${currentUser.id}__${FINAL_EXAM_DETAILS.code}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      try {
-        await setDoc(doc(db, 'examSubmissions', examDocId), {
-          studentDocId: currentUser.id,
-          uid: currentUser.id,
-          studentIdCode: studentData.studentId.slice(0, 40),
-          studentName: studentData.fullName.slice(0, 120),
-          examCode: FINAL_EXAM_DETAILS.code,
-          examTitle: FINAL_EXAM_DETAILS.title,
-          answers: params.answers.slice(0, 10),
-          writtenResponse: params.writtenResponse.slice(0, 4000),
-          status: 'Submitted',
-          objectiveScore: null,
-          writtenScore: null,
-          finalScore: null,
-          passed: false,
-          instructorFeedback: '',
-          submittedAt: serverTimestamp(),
-          gradedAt: null,
-          gradedBy: null,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'student',
-          identifier: `${studentData.studentId} (${studentData.email})`,
-          displayName: studentData.fullName,
-          event: `Submitted Final Exam (${FINAL_EXAM_DETAILS.code})`,
-          provider: 'google',
-          success: true,
-        });
-
-        await loadFirestoreStudentDashboard(currentUser.id);
-        return {
-          ok: true,
-          message: 'Final Examination submitted and locked for Administrator verification.',
-        };
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `examSubmissions/${examDocId}`);
-        return {ok: false, message: 'Unable to record Final Examination in Firestore.'};
-      }
-    }
 
     try {
       const res = await fetch('/api/portal/student/exam/submit', {
@@ -1941,42 +1294,6 @@ export const PortalPage: React.FC = () => {
     setAdminActionMsg(null);
     setAdminActionErr(null);
 
-    if (currentUser.backend === 'firebase') {
-      const asgDocId = buildSafeId('asg');
-      try {
-        await setDoc(doc(db, 'academyAssignments', asgDocId), {
-          code: payload.code.slice(0, 32),
-          weekNumber: payload.weekNumber,
-          title: payload.title.slice(0, 160),
-          description: payload.description.slice(0, 3000),
-          deliverables: payload.deliverables.slice(0, 1000),
-          dueLabel: payload.dueLabel.slice(0, 120),
-          maxScore: 100,
-          published: true,
-          createdBy: (currentUser.email || currentUser.id).slice(0, 128),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event: `Published Assignment ${payload.code} (Week ${payload.weekNumber})`,
-          provider: 'google',
-          success: true,
-        });
-
-        setAdminActionMsg(`Published custom assignment ${payload.code} to Training Academy.`);
-        await loadFirestoreAdminOverview();
-        return true;
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `academyAssignments/${asgDocId}`);
-        setAdminActionErr('Unable to publish assignment to Firestore.');
-        return false;
-      }
-    }
 
     try {
       const res = await fetch('/api/portal/admin/assignments', {
@@ -2010,36 +1327,6 @@ export const PortalPage: React.FC = () => {
     setAdminActionMsg(null);
     setAdminActionErr(null);
 
-    if (currentUser.backend === 'firebase') {
-      const subTarget = adminAssignmentSubmissions.find((s) => s.id === submissionId);
-      try {
-        await updateDoc(doc(db, 'assignmentSubmissions', submissionId), {
-          status: 'Graded',
-          score: Math.max(0, Math.min(100, Math.round(score))),
-          instructorFeedback: instructorFeedback.slice(0, 1000),
-          gradedAt: serverTimestamp(),
-          gradedBy: (currentUser.fullName || currentUser.email).slice(0, 120),
-          updatedAt: serverTimestamp(),
-        });
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event: `Graded Assignment ${subTarget?.assignmentCode || ''} (${Math.round(score)}%)`,
-          provider: 'google',
-          success: true,
-        });
-
-        setAdminActionMsg(`Saved assignment grade (${Math.round(score)}%) and feedback.`);
-        await loadFirestoreAdminOverview();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `assignmentSubmissions/${submissionId}`);
-        setAdminActionErr('Failed to save assignment grade.');
-      }
-      return;
-    }
 
     const res = await fetch(
       `/api/portal/admin/assignment-submissions/${encodeURIComponent(submissionId)}`,
@@ -2073,44 +1360,6 @@ export const PortalPage: React.FC = () => {
     setAdminActionMsg(null);
     setAdminActionErr(null);
 
-    if (currentUser.backend === 'firebase') {
-      const obj = Math.max(0, Math.min(100, Math.round(objectiveScore)));
-      const wr = Math.max(0, Math.min(100, Math.round(writtenScore)));
-      const finalScore = Math.round(obj * 0.6 + wr * 0.4);
-      const passed = finalScore >= 70;
-      const targetExam = adminExamSubmissions.find((ex) => ex.id === examId);
-
-      try {
-        await updateDoc(doc(db, 'examSubmissions', examId), {
-          status: 'Graded',
-          objectiveScore: obj,
-          writtenScore: wr,
-          finalScore,
-          passed,
-          instructorFeedback: instructorFeedback.slice(0, 1000),
-          gradedAt: serverTimestamp(),
-          gradedBy: (currentUser.fullName || currentUser.email).slice(0, 120),
-          updatedAt: serverTimestamp(),
-        });
-
-        await writeFirestoreLoginLog({
-          uid: currentUser.id,
-          role: 'admin',
-          identifier: currentUser.email,
-          displayName: currentUser.fullName,
-          event: `Graded Final Exam ${targetExam?.studentIdCode || ''} (${finalScore}% · ${passed ? 'Passed' : 'Resit'})`,
-          provider: 'google',
-          success: true,
-        });
-
-        setAdminActionMsg(`Finalized examination score (${finalScore}% · ${passed ? 'PASSED' : 'RESIT'}).`);
-        await loadFirestoreAdminOverview();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `examSubmissions/${examId}`);
-        setAdminActionErr('Failed to finalize exam grade.');
-      }
-      return;
-    }
 
     const res = await fetch(`/api/portal/admin/exam-submissions/${encodeURIComponent(examId)}`, {
       method: 'PATCH',
@@ -2136,8 +1385,88 @@ export const PortalPage: React.FC = () => {
     ...customAssignments,
   ];
 
+  // If an admin session is already active in context and user lands on /portal,
+  // route them directly to the separate Admin Dashboard page.
+  if (academyPortal.sessionToken && academyPortal.currentUser?.role === 'admin' && onNavigate) {
+    return (
+      <div className="bg-[#F8F9FB] min-h-[70vh] flex items-center justify-center px-4 py-16">
+        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-lg p-8 space-y-5 text-center">
+          <p className="text-xs font-mono uppercase tracking-[0.14em] text-[#9D7D43]">
+            Administrator Session Active
+          </p>
+          <h1 className="font-display font-bold text-2xl text-[#171C2B]">
+            Welcome back, {academyPortal.currentUser.fullName}
+          </h1>
+          <p className="text-sm text-[#475569]">
+            Open the standalone Admin Dashboard to manage admissions, students, courses, schedules,
+            instructors, attendance, assessments, certificates, payments, and director reports.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('/training-academy/admin')}
+              className="px-5 py-2.5 rounded-md bg-[#171C2B] text-white text-sm font-semibold hover:bg-[#101116] whitespace-nowrap cursor-pointer"
+            >
+              Open Admin Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void academyPortal.signOutPortal();
+                void handleSignOut();
+              }}
+              className="px-5 py-2.5 rounded-md border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // If a student session is already active in context and user lands on /portal,
+  // route them directly to the separate Student Dashboard page.
+  if (academyPortal.sessionToken && academyPortal.currentUser?.role === 'student' && onNavigate) {
+    return (
+      <div className="bg-[#F8F9FB] min-h-[70vh] flex items-center justify-center px-4 py-16">
+        <div className="max-w-lg w-full bg-white border border-slate-200 rounded-lg p-8 space-y-5 text-center">
+          <p className="text-xs font-mono uppercase tracking-[0.14em] text-[#9D7D43]">
+            Signed In · {academyPortal.studentData?.studentId || academyPortal.currentUser.studentId}
+          </p>
+          <h1 className="font-display font-bold text-2xl text-[#171C2B]">
+            Welcome back, {academyPortal.currentUser.fullName}
+          </h1>
+          <p className="text-sm text-[#475569]">
+            Your Student Dashboard is hosted on its own dedicated page with admissions, courses,
+            fees and receipts, timetable, learning materials, exams, and certificates.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => onNavigate('/training-academy/dashboard')}
+              className="px-5 py-2.5 rounded-md bg-[#171C2B] text-white text-sm font-semibold hover:bg-[#101116] whitespace-nowrap cursor-pointer"
+            >
+              Open Student Dashboard
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void academyPortal.signOutPortal();
+                void handleSignOut();
+              }}
+              className="px-5 py-2.5 rounded-md border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // =========================================================================
-  // AUTHENTICATED STUDENT PORTAL VIEW
+  // AUTHENTICATED STUDENT PORTAL VIEW (fallback if rendered without onNavigate)
   // =========================================================================
   if (sessionToken && currentUser?.role === 'student' && studentData) {
     const isPortalUnlocked =
@@ -2268,7 +1597,7 @@ export const PortalPage: React.FC = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {studentData.modules.map((mod) => {
                 const lockedByCompletion =
-                  currentUser.backend === 'firebase' && mod.status === 'Completed';
+                  false;
                 return (
                   <div
                     key={mod.id}
@@ -2561,7 +1890,10 @@ export const PortalPage: React.FC = () => {
                 },
                 {id: 'logs', label: `Login Logs (${allLogs.length})`},
                 ...(currentUser.backend === 'express'
-                  ? [{id: 'enquiries' as AdminTab, label: `Website Enquiries (${allSubmissions.length})`}]
+                  ? [
+                      {id: 'admins' as AdminTab, label: `Admins & Invites (${allAdmins.length})`},
+                      {id: 'enquiries' as AdminTab, label: `Website Enquiries (${allSubmissions.length})`},
+                    ]
                   : []),
               ] as {id: AdminTab; label: string}[]
             ).map((tab) => (
@@ -2765,7 +2097,7 @@ export const PortalPage: React.FC = () => {
 
                 {filteredStudents.length === 0 ? (
                   <p className="text-sm text-[#475569] py-4">
-                    No students enrolled yet. Enroll students above or let students sign up with Google.
+                    No students enrolled yet. Enroll students above or let students register through the portal.
                   </p>
                 ) : (
                   <div className="space-y-4">
@@ -2849,6 +2181,12 @@ export const PortalPage: React.FC = () => {
                                     <Download className="w-3 h-3" aria-hidden="true" />
                                     <span>Receipt</span>
                                   </button>
+                                )}
+                                {stu.resetRequestedAt && (
+                                  <span className="inline-flex items-center gap-1 font-semibold text-amber-800">
+                                    <AlertCircle className="w-3.5 h-3.5 text-amber-700" aria-hidden="true" />
+                                    <span>Password Reset Requested</span>
+                                  </span>
                                 )}
                               </div>
                             </div>
@@ -2962,26 +2300,66 @@ export const PortalPage: React.FC = () => {
                         </div>
 
                         {currentUser.backend === 'express' && resetTargetId === stu.id && (
-                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-2 border-t border-slate-200">
-                            <input
-                              type="password"
-                              minLength={8}
-                              value={resetPasswordValue}
-                              onChange={(e) => setResetPasswordValue(e.target.value)}
-                              placeholder="Enter new password (min 8 chars)"
-                              className="flex-1 px-3 py-1.5 rounded-md bg-white border border-slate-300 text-xs"
-                            />
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void handleAdminUpdateStudent(stu.id, {
-                                  resetPassword: resetPasswordValue,
-                                })
-                              }
-                              className="px-4 py-1.5 rounded-md bg-[#171C2B] text-white text-xs font-semibold cursor-pointer"
-                            >
-                              Save New Password
-                            </button>
+                          <div className="space-y-3 pt-3 border-t border-slate-200">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-md bg-[#F8F9FB] border border-slate-200">
+                              <div className="text-xs text-[#475569]">
+                                <strong className="text-[#171C2B]">Recommended:</strong> Issue a single-use 30-minute reset code so the student sets their own password.
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void handleGenerateStudentResetCode(stu.id)}
+                                className="px-3.5 py-1.5 rounded-md bg-[#C6A66B] text-[#101116] text-xs font-bold hover:bg-[#DFC28A] whitespace-nowrap cursor-pointer"
+                              >
+                                Generate Reset Code
+                              </button>
+                            </div>
+
+                            {generatedStudentResetCode?.studentRecordId === stu.id && (
+                              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-md bg-emerald-50 border border-emerald-200 text-xs text-emerald-950">
+                                <span>
+                                  One-time code:{' '}
+                                  <strong className="font-mono tracking-wider">
+                                    {generatedStudentResetCode.code}
+                                  </strong>{' '}
+                                  (valid 30 mins)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(
+                                      generatedStudentResetCode.code,
+                                    );
+                                    setCopiedStudentReset(true);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-emerald-300 font-semibold text-emerald-900 cursor-pointer"
+                                >
+                                  <Copy className="w-3 h-3" aria-hidden="true" />
+                                  <span>{copiedStudentReset ? 'Copied' : 'Copy Code'}</span>
+                                </button>
+                              </div>
+                            )}
+
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                              <input
+                                type="password"
+                                minLength={8}
+                                value={resetPasswordValue}
+                                onChange={(e) => setResetPasswordValue(e.target.value)}
+                                placeholder="Or set a temporary password directly (min 8 chars)"
+                                className="flex-1 px-3 py-1.5 rounded-md bg-white border border-slate-300 text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAdminUpdateStudent(stu.id, {
+                                    resetPassword: resetPasswordValue,
+                                  })
+                                }
+                                className="px-4 py-1.5 rounded-md bg-[#171C2B] text-white text-xs font-semibold cursor-pointer"
+                              >
+                                Save New Password
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -3000,7 +2378,7 @@ export const PortalPage: React.FC = () => {
                     Student &amp; Admin Authentication Logs
                   </h2>
                   <p className="text-xs text-[#475569]">
-                    Auditable record of Google and portal sign-ins, failed attempts, account creations, and credential resets.
+                    Auditable record of student and admin sign-ins, failed attempts, account creations, invite codes, and credential resets.
                   </p>
                 </div>
 
@@ -3081,6 +2459,141 @@ export const PortalPage: React.FC = () => {
             />
           )}
 
+          {adminTab === 'admins' && currentUser.backend === 'express' && (
+            <div className="space-y-8">
+              <div className="p-6 sm:p-8 rounded-lg bg-white border border-slate-200 space-y-5">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <KeyRound className="w-5 h-5 text-[#171C2B]" aria-hidden="true" />
+                    <h2 className="font-display font-bold text-lg text-[#171C2B]">
+                      Invite Another Administrator
+                    </h2>
+                  </div>
+                  <p className="text-sm text-[#475569]">
+                    Generate a single-use invite code valid for 7 days. Share it securely with a trusted colleague so they can register via the <strong>Admin Sign Up</strong> form.
+                  </p>
+                </div>
+
+                <form
+                  onSubmit={handleGenerateAdminInvite}
+                  className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-end"
+                >
+                  <div className="flex-1">
+                    <label
+                      htmlFor="invite-label"
+                      className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                    >
+                      Invite Label (Optional)
+                    </label>
+                    <input
+                      id="invite-label"
+                      type="text"
+                      maxLength={80}
+                      value={inviteLabel}
+                      onChange={(e) => setInviteLabel(e.target.value)}
+                      placeholder="e.g. Academy Commandant or Registrar"
+                      className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={creatingInvite}
+                    className="px-5 py-2.5 rounded-md bg-[#171C2B] text-white text-sm font-bold hover:bg-[#101116] disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                  >
+                    {creatingInvite ? 'Generating...' : 'Generate Invite Code'}
+                  </button>
+                </form>
+
+                {createdInviteCode && (
+                  <div className="p-4 rounded-md bg-[#171C2B] text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <p className="text-[11px] font-mono uppercase tracking-wider text-[#C6A66B]">
+                        One-Time Admin Invite Code (Shown Once)
+                      </p>
+                      <p className="font-mono text-base sm:text-lg font-bold tracking-wider break-all">
+                        {createdInviteCode}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(createdInviteCode).then(() => {
+                          setCopiedInvite(true);
+                          window.setTimeout(() => setCopiedInvite(false), 2500);
+                        });
+                      }}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-[#C6A66B] text-[#101116] text-xs font-bold hover:bg-[#DFC28A] transition-colors shrink-0 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{copiedInvite ? 'Copied' : 'Copy Code'}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div className="p-6 rounded-lg bg-white border border-slate-200 space-y-4">
+                  <h3 className="font-display font-bold text-base text-[#171C2B]">
+                    Registered Administrators ({allAdmins.length})
+                  </h3>
+                  {allAdmins.length === 0 ? (
+                    <p className="text-sm text-[#475569]">
+                      Signed in using the server passcode. You can invite named administrators above.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-200">
+                      {allAdmins.map((adm) => (
+                        <li key={adm.id} className="py-3 space-y-0.5">
+                          <p className="text-sm font-semibold text-[#171C2B]">{adm.fullName}</p>
+                          <p className="text-xs font-mono text-[#475569] break-all">{adm.email}</p>
+                          <p className="text-[11px] text-[#64748B]">
+                            Last sign-in: {formatDateTime(adm.lastLoginAt)}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="p-6 rounded-lg bg-white border border-slate-200 space-y-4">
+                  <h3 className="font-display font-bold text-base text-[#171C2B]">
+                    Recent Invite Codes ({adminInvites.length})
+                  </h3>
+                  {adminInvites.length === 0 ? (
+                    <p className="text-sm text-[#475569]">
+                      No invite codes have been issued yet.
+                    </p>
+                  ) : (
+                    <ul className="divide-y divide-slate-200">
+                      {adminInvites.map((inv) => (
+                        <li key={inv.id} className="py-3 flex items-start justify-between gap-3">
+                          <div className="space-y-0.5 min-w-0">
+                            <p className="text-sm font-semibold text-[#171C2B]">{inv.label}</p>
+                            <p className="text-[11px] text-[#64748B]">
+                              Expires: {formatDateTime(inv.expiresAt)}
+                              {inv.usedByEmail ? ` · Used by ${inv.usedByEmail}` : ''}
+                            </p>
+                          </div>
+                          <span
+                            className={`text-[11px] font-mono font-semibold shrink-0 ${
+                              inv.status === 'Active'
+                                ? 'text-emerald-700'
+                                : inv.status === 'Used'
+                                  ? 'text-[#475569]'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {adminTab === 'enquiries' && currentUser.backend === 'express' && (
             <div className="p-6 sm:p-8 rounded-lg bg-white border border-slate-200 space-y-5">
               <div className="flex items-center gap-2">
@@ -3143,13 +2656,13 @@ export const PortalPage: React.FC = () => {
             <UmbraAcademyLogo variant="dark" size="lg" showWordmark showSubmark />
             <div className="inline-flex items-center gap-2 text-xs font-mono uppercase tracking-[0.18em] text-[#C6A66B]">
               <GraduationCap className="w-4 h-4" aria-hidden="true" />
-              <span>UMBRA VIP Digital Operations &amp; 4-Week Programme</span>
+              <span>UMBRA VIP Training Academy · {PORTAL_TRAINING_DURATION}</span>
             </div>
             <h1 className="font-display font-extrabold text-3xl sm:text-4xl lg:text-5xl tracking-tight text-white">
               TRAINING ACADEMY
             </h1>
             <p className="text-base sm:text-lg text-[#B8BEC9] leading-relaxed max-w-2xl">
-              Sign in or sign up with Google or academy credentials to complete 4-week modules, submit weekly assignments and final examinations, generate your Student ID Card, and receive admin-approved completion certificates.
+              Sign in or register to access your enrolled course modules, downloadable PDF study manuals, assignments, final examinations, Student ID Card, and admin-approved completion certificates.
             </p>
           </div>
 
@@ -3199,10 +2712,10 @@ export const PortalPage: React.FC = () => {
                     {statusLoading
                       ? 'Checking administrator configuration...'
                       : portalStatus.envPasscodeActive
-                        ? 'Authorized administrators can sign in with their verified Google admin account or server passcode to approve completion certificates.'
+                        ? 'Authorized administrators can sign in with their admin credentials or server passcode, or register a new admin via the Admin Sign Up tab.'
                         : portalStatus.adminConfigured
-                          ? 'Authorized administrators can sign in via verified Google Admin Login or registered admin email and password to approve completion certificates.'
-                          : 'Sign in with an authorized Google Admin account, or complete the one-time First-Run Admin Setup.'}
+                          ? 'Authorized administrators can sign in with their registered email and password, or invite colleagues via one-time codes on Admin Sign Up.'
+                          : 'Complete the primary administrator setup using the Admin Sign Up tab.'}
                   </p>
                 </div>
               </div>
@@ -3240,11 +2753,10 @@ export const PortalPage: React.FC = () => {
                 <span>Audited Session Security</span>
               </div>
               <p className="text-xs sm:text-sm text-[#475569] leading-relaxed">
-                Google OAuth sign-ins and portal credential sessions are verified before database access, and every Student and Admin sign-in is logged.
+                All portal sessions are verified on the server before Academy database access, passwords are hashed securely, and every Student and Admin sign-in is logged.
               </p>
               <p className="text-xs font-mono tabular-nums text-[#475569]">
-                Portal Sync: {authReady ? 'Ready' : 'Initialising'} · Credential Roster:{' '}
-                {portalStatus.studentCount}
+                Enrolled Roster: {portalStatus.studentCount}
               </p>
             </div>
           </div>
@@ -3258,6 +2770,7 @@ export const PortalPage: React.FC = () => {
                     {id: 'student-login', label: 'Student Login'},
                     {id: 'student-register', label: 'Register Student'},
                     {id: 'admin-login', label: 'Admin Login'},
+                    {id: 'admin-register', label: 'Admin Sign Up'},
                   ] as {id: AuthMode; label: string}[]
                 ).map((mode) => (
                   <button
@@ -3310,24 +2823,24 @@ export const PortalPage: React.FC = () => {
                       Training Academy Student Sign-In
                     </h2>
                     <p className="text-sm text-[#475569]">
-                      Sign in with Google or use your assigned Student ID / email address to access your coursework, study materials, Student ID Card, and certificates.
+                      Sign in with Google or use your assigned Student ID / email and password to access your enrolled course, downloadable PDF study manuals, Student ID Card, and certificates.
                     </p>
                   </div>
 
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={() => void handleGoogleStudentAuth('login')}
-                    className="w-full inline-flex items-center justify-center gap-3 px-5 py-3 rounded-md bg-white border border-slate-300 text-sm font-semibold text-[#171C2B] hover:bg-slate-50 hover:border-[#171C2B] transition-colors disabled:opacity-60 cursor-pointer"
+                    onClick={() => void handleGoogleAuth('student', 'login')}
+                    className="w-full px-4 py-2.5 rounded-md bg-white border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-[#F8F9FB] hover:border-slate-400 disabled:opacity-60 transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
                   >
                     <GoogleBadgeIcon />
-                    <span>Sign in with Google</span>
+                    <span>{googleBusy ? 'Connecting to Google...' : 'Continue with Google'}</span>
                   </button>
 
-                  <div className="relative flex items-center py-1">
+                  <div className="relative flex items-center" aria-hidden="true">
                     <div className="flex-grow border-t border-slate-200" />
-                    <span className="shrink mx-3 text-xs font-mono uppercase text-[#64748B]">
-                      Or Student ID &amp; Password
+                    <span className="px-3 text-[11px] font-mono uppercase tracking-wider text-[#64748B]">
+                      Or email &amp; password
                     </span>
                     <div className="flex-grow border-t border-slate-200" />
                   </div>
@@ -3352,12 +2865,27 @@ export const PortalPage: React.FC = () => {
                     </div>
 
                     <div>
-                      <label
-                        htmlFor="stu-login-pw"
-                        className="block text-sm font-semibold text-[#171C2B] mb-1.5"
-                      >
-                        Password *
-                      </label>
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
+                        <label
+                          htmlFor="stu-login-pw"
+                          className="block text-sm font-semibold text-[#171C2B]"
+                        >
+                          Password *
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForgotIdentifier(studentIdentifier.trim());
+                            setForgotStep('request');
+                            setAuthError(null);
+                            setAuthSuccess(null);
+                            setAuthMode('student-forgot');
+                          }}
+                          className="text-xs font-semibold text-[#9D7D43] underline underline-offset-4 hover:text-[#171C2B] cursor-pointer"
+                        >
+                          Forgot password?
+                        </button>
+                      </div>
                       <input
                         id="stu-login-pw"
                         type="password"
@@ -3389,6 +2917,192 @@ export const PortalPage: React.FC = () => {
                 </div>
               )}
 
+              {/* 1b. Student Forgot / Reset Password */}
+              {authMode === 'student-forgot' && (
+                <div className="space-y-6">
+                  <div className="space-y-1">
+                    <h2 className="font-display font-bold text-xl text-[#171C2B]">
+                      Reset Student Password
+                    </h2>
+                    <p className="text-sm text-[#475569]">
+                      Request a one-time reset code from the Academy Administrator, or enter a code you already received to set a new password. Students registered with Google can sign in directly with Google anytime.
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 p-1 bg-[#F8F9FB] border border-slate-200 rounded-md">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotStep('request');
+                        setAuthError(null);
+                      }}
+                      className={`flex-1 px-3 py-2 rounded text-xs font-semibold cursor-pointer ${
+                        forgotStep === 'request'
+                          ? 'bg-[#171C2B] text-white'
+                          : 'text-[#475569] hover:text-[#171C2B]'
+                      }`}
+                    >
+                      1. Request Reset Code
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForgotStep('reset');
+                        setAuthError(null);
+                      }}
+                      className={`flex-1 px-3 py-2 rounded text-xs font-semibold cursor-pointer ${
+                        forgotStep === 'reset'
+                          ? 'bg-[#171C2B] text-white'
+                          : 'text-[#475569] hover:text-[#171C2B]'
+                      }`}
+                    >
+                      2. I Have a Reset Code
+                    </button>
+                  </div>
+
+                  {forgotStep === 'request' ? (
+                    <form onSubmit={handleStudentForgotPassword} className="space-y-4">
+                      <div>
+                        <label
+                          htmlFor="stu-forgot-id"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          Student ID or Registered Email *
+                        </label>
+                        <input
+                          id="stu-forgot-id"
+                          type="text"
+                          required
+                          value={forgotIdentifier}
+                          onChange={(e) => setForgotIdentifier(e.target.value)}
+                          placeholder="UMB-STU-2026-001 or student@email.com"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <button
+                          type="submit"
+                          disabled={authBusy}
+                          className="px-6 py-3 rounded-md bg-[#171C2B] text-white text-sm font-bold hover:bg-[#101116] disabled:opacity-60 cursor-pointer"
+                        >
+                          {authBusy ? 'SENDING REQUEST...' : 'REQUEST RESET CODE'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('student-login');
+                            setAuthError(null);
+                            setAuthSuccess(null);
+                          }}
+                          className="text-xs font-semibold text-[#171C2B] underline underline-offset-4 hover:text-[#9D7D43] cursor-pointer"
+                        >
+                          Back to Student Login
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleStudentResetWithCode} className="space-y-4">
+                      <div>
+                        <label
+                          htmlFor="stu-reset-id"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          Student ID or Registered Email *
+                        </label>
+                        <input
+                          id="stu-reset-id"
+                          type="text"
+                          required
+                          value={forgotIdentifier}
+                          onChange={(e) => setForgotIdentifier(e.target.value)}
+                          placeholder="UMB-STU-2026-001 or student@email.com"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="stu-reset-code"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          One-Time Reset Code *
+                        </label>
+                        <input
+                          id="stu-reset-code"
+                          type="text"
+                          required
+                          value={resetCodeInput}
+                          onChange={(e) => setResetCodeInput(e.target.value.toUpperCase())}
+                          placeholder="UMB-RST-XXXX-XXXX"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm font-mono text-[#101116]"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label
+                            htmlFor="stu-reset-pw"
+                            className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                          >
+                            New Password (min 8 chars) *
+                          </label>
+                          <input
+                            id="stu-reset-pw"
+                            type="password"
+                            required
+                            minLength={8}
+                            value={resetNewPassword}
+                            onChange={(e) => setResetNewPassword(e.target.value)}
+                            placeholder="Enter new password"
+                            className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="stu-reset-pw2"
+                            className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                          >
+                            Confirm Password *
+                          </label>
+                          <input
+                            id="stu-reset-pw2"
+                            type="password"
+                            required
+                            minLength={8}
+                            value={resetConfirmPassword}
+                            onChange={(e) => setResetConfirmPassword(e.target.value)}
+                            placeholder="Re-enter new password"
+                            className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <button
+                          type="submit"
+                          disabled={authBusy}
+                          className="px-6 py-3 rounded-md bg-[#C6A66B] text-[#101116] text-sm font-bold hover:bg-[#DFC28A] disabled:opacity-60 cursor-pointer"
+                        >
+                          {authBusy ? 'UPDATING PASSWORD...' : 'SET NEW PASSWORD'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('student-login');
+                            setAuthError(null);
+                            setAuthSuccess(null);
+                          }}
+                          className="text-xs font-semibold text-[#171C2B] underline underline-offset-4 hover:text-[#9D7D43] cursor-pointer"
+                        >
+                          Back to Student Login
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </div>
+              )}
+
               {/* 2. Student Registration */}
               {authMode === 'student-register' && (
                 <div className="space-y-6">
@@ -3397,7 +3111,7 @@ export const PortalPage: React.FC = () => {
                       Sign Up for Training Academy
                     </h2>
                     <p className="text-sm text-[#475569]">
-                      Select your course (durations range from 3 days to 6 weeks) and sign up with Google or email to receive your Student ID Card.
+                      Select your course (durations range from 3 days to 6 weeks), upload your passport photograph, and register to receive your Student ID Card.
                     </p>
                   </div>
 
@@ -3428,17 +3142,19 @@ export const PortalPage: React.FC = () => {
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={() => void handleGoogleStudentAuth('signup')}
-                    className="w-full inline-flex items-center justify-center gap-3 px-5 py-3 rounded-md bg-white border border-slate-300 text-sm font-semibold text-[#171C2B] hover:bg-slate-50 hover:border-[#171C2B] transition-colors disabled:opacity-60 cursor-pointer"
+                    onClick={() => void handleGoogleAuth('student', 'signup')}
+                    className="w-full px-4 py-2.5 rounded-md bg-white border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-[#F8F9FB] hover:border-slate-400 disabled:opacity-60 transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
                   >
                     <GoogleBadgeIcon />
-                    <span>Sign up with Google</span>
+                    <span>
+                      {googleBusy ? 'Connecting to Google...' : 'Sign up with Google'}
+                    </span>
                   </button>
 
-                  <div className="relative flex items-center py-1">
+                  <div className="relative flex items-center" aria-hidden="true">
                     <div className="flex-grow border-t border-slate-200" />
-                    <span className="shrink mx-3 text-xs font-mono uppercase text-[#64748B]">
-                      Or Register with Email &amp; Password
+                    <span className="px-3 text-[11px] font-mono uppercase tracking-wider text-[#64748B]">
+                      Or register with email
                     </span>
                     <div className="flex-grow border-t border-slate-200" />
                   </div>
@@ -3578,7 +3294,7 @@ export const PortalPage: React.FC = () => {
                           className="w-full text-xs text-[#334155] file:mr-3 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-[#171C2B] file:text-white hover:file:bg-[#101116] cursor-pointer"
                         />
                         <p className="text-[11px] text-[#475569]">
-                          Displayed on your official Academy Student Identification Card. (Google Sign-Up students upload their passport on the next screen.)
+                          Displayed on your official Academy Student Identification Card.
                         </p>
                       </div>
                     </div>
@@ -3602,26 +3318,8 @@ export const PortalPage: React.FC = () => {
                       Administrator Sign-In
                     </h2>
                     <p className="text-sm text-[#475569]">
-                      Sign in with your authorized Google Administrator account or portal admin credentials.
+                      Sign in with your administrator email and password (or server passcode) to manage students, verify payments, grade exams, and issue certificates.
                     </p>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={authBusy}
-                    onClick={() => void handleGoogleAdminAuth()}
-                    className="w-full inline-flex items-center justify-center gap-3 px-5 py-3 rounded-md bg-white border border-slate-300 text-sm font-semibold text-[#171C2B] hover:bg-slate-50 hover:border-[#171C2B] transition-colors disabled:opacity-60 cursor-pointer"
-                  >
-                    <GoogleBadgeIcon />
-                    <span>Sign in with Google (Admin)</span>
-                  </button>
-
-                  <div className="relative flex items-center py-1">
-                    <div className="flex-grow border-t border-slate-200" />
-                    <span className="shrink mx-3 text-xs font-mono uppercase text-[#64748B]">
-                      Or Admin Credentials
-                    </span>
-                    <div className="flex-grow border-t border-slate-200" />
                   </div>
 
                   {!portalStatus.adminConfigured && !portalStatus.envPasscodeActive ? (
@@ -3693,7 +3391,28 @@ export const PortalPage: React.FC = () => {
                       </button>
                     </form>
                   ) : (
-                    <form onSubmit={handleAdminLogin} className="space-y-4">
+                    <div className="space-y-5">
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={() => void handleGoogleAuth('admin', 'login')}
+                        className="w-full px-4 py-2.5 rounded-md bg-white border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-[#F8F9FB] hover:border-slate-400 disabled:opacity-60 transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
+                      >
+                        <GoogleBadgeIcon />
+                        <span>
+                          {googleBusy ? 'Verifying with Google...' : 'Sign in with Google'}
+                        </span>
+                      </button>
+
+                      <div className="relative flex items-center" aria-hidden="true">
+                        <div className="flex-grow border-t border-slate-200" />
+                        <span className="px-3 text-[11px] font-mono uppercase tracking-wider text-[#64748B]">
+                          Or email &amp; passcode
+                        </span>
+                        <div className="flex-grow border-t border-slate-200" />
+                      </div>
+
+                      <form onSubmit={handleAdminLogin} className="space-y-4">
                       <div>
                         <label
                           htmlFor="adm-login-email"
@@ -3730,15 +3449,200 @@ export const PortalPage: React.FC = () => {
                         />
                       </div>
 
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <button
+                          type="submit"
+                          disabled={authBusy}
+                          className="px-6 py-3 rounded-md bg-[#171C2B] text-white text-sm font-bold hover:bg-[#101116] disabled:opacity-60 cursor-pointer"
+                        >
+                          {authBusy ? 'VERIFYING...' : 'SIGN IN AS ADMIN'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthMode('admin-register');
+                            setAuthError(null);
+                            setAuthSuccess(null);
+                          }}
+                          className="text-xs font-semibold text-[#171C2B] underline underline-offset-4 hover:text-[#9D7D43] cursor-pointer"
+                        >
+                          Need an admin account? Sign up
+                        </button>
+                      </div>
+                      </form>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 4. Administrator Sign-Up */}
+              {authMode === 'admin-register' && (
+                <div className="space-y-6">
+                  <div className="space-y-1">
+                    <h2 className="font-display font-bold text-xl text-[#171C2B]">
+                      Administrator Sign Up
+                    </h2>
+                    <p className="text-sm text-[#475569]">
+                      {portalStatus.adminConfigured || portalStatus.envPasscodeActive
+                        ? 'Register a new administrator account using your server passcode or a one-time invite code issued by an existing admin.'
+                        : 'Create the primary administrator account for the UMBRA Training Academy portal.'}
+                    </p>
+                  </div>
+
+                  <form onSubmit={handleAdminRegister} className="space-y-4">
+                    <div className="hidden" aria-hidden="true">
+                      <label htmlFor="adm-reg-hp">Leave blank</label>
+                      <input
+                        id="adm-reg-hp"
+                        type="text"
+                        tabIndex={-1}
+                        autoComplete="off"
+                        value={adminHoneypot}
+                        onChange={(e) => setAdminHoneypot(e.target.value)}
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="adm-reg-name"
+                        className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                      >
+                        Administrator Full Name *
+                      </label>
+                      <input
+                        id="adm-reg-name"
+                        type="text"
+                        required
+                        minLength={2}
+                        value={adminName}
+                        onChange={(e) => setAdminName(e.target.value)}
+                        placeholder="Enter full name"
+                        className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                      />
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="adm-reg-email"
+                        className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                      >
+                        Administrator Email *
+                      </label>
+                      <input
+                        id="adm-reg-email"
+                        type="email"
+                        required
+                        value={adminEmail}
+                        onChange={(e) => setAdminEmail(e.target.value)}
+                        placeholder="admin@organisation.com"
+                        className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label
+                          htmlFor="adm-reg-pw"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          Password (min 8 chars) *
+                        </label>
+                        <input
+                          id="adm-reg-pw"
+                          type="password"
+                          required
+                          minLength={8}
+                          value={adminPassword}
+                          onChange={(e) => setAdminPassword(e.target.value)}
+                          placeholder="Create a strong password"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="adm-reg-pw2"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          Confirm Password *
+                        </label>
+                        <input
+                          id="adm-reg-pw2"
+                          type="password"
+                          required
+                          minLength={8}
+                          value={adminConfirmPassword}
+                          onChange={(e) => setAdminConfirmPassword(e.target.value)}
+                          placeholder="Re-enter password"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm text-[#101116]"
+                        />
+                      </div>
+                    </div>
+
+                    {(portalStatus.adminConfigured || portalStatus.envPasscodeActive) && (
+                      <div>
+                        <label
+                          htmlFor="adm-reg-code"
+                          className="block text-sm font-semibold text-[#171C2B] mb-1.5"
+                        >
+                          Authorization / One-Time Invite Code *
+                        </label>
+                        <input
+                          id="adm-reg-code"
+                          type="text"
+                          required
+                          value={adminAuthCode}
+                          onChange={(e) => setAdminAuthCode(e.target.value)}
+                          placeholder="UMB-ADM-XXXX-XXXX-XXXX"
+                          className="w-full px-3.5 py-2.5 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm font-mono text-[#101116]"
+                        />
+                        <p className="text-xs text-[#64748B] mt-1.5">
+                          To protect student records and payment verification, additional admin accounts require an invite code generated from inside the Admin Dashboard or your server&apos;s <span className="font-mono">PORTAL_ADMIN_PASSCODE</span>.
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                       <button
                         type="submit"
                         disabled={authBusy}
                         className="px-6 py-3 rounded-md bg-[#171C2B] text-white text-sm font-bold hover:bg-[#101116] disabled:opacity-60 cursor-pointer"
                       >
-                        {authBusy ? 'VERIFYING...' : 'SIGN IN AS ADMIN'}
+                        {authBusy ? 'CREATING ADMIN ACCOUNT...' : 'CREATE ADMIN ACCOUNT'}
                       </button>
-                    </form>
-                  )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthMode('admin-login');
+                          setAuthError(null);
+                          setAuthSuccess(null);
+                        }}
+                        className="text-xs font-semibold text-[#171C2B] underline underline-offset-4 hover:text-[#9D7D43] cursor-pointer"
+                      >
+                        Already have an admin account? Sign in
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="relative flex items-center" aria-hidden="true">
+                    <div className="flex-grow border-t border-slate-200" />
+                    <span className="px-3 text-[11px] font-mono uppercase tracking-wider text-[#64748B]">
+                      Or register via Google
+                    </span>
+                    <div className="flex-grow border-t border-slate-200" />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={() => void handleGoogleAuth('admin', 'signup')}
+                    className="w-full px-4 py-2.5 rounded-md bg-white border border-slate-300 text-[#171C2B] text-sm font-semibold hover:bg-[#F8F9FB] hover:border-slate-400 disabled:opacity-60 transition-colors flex items-center justify-center gap-2.5 cursor-pointer"
+                  >
+                    <GoogleBadgeIcon />
+                    <span>
+                      {googleBusy ? 'Connecting to Google...' : 'Sign up with Google'}
+                    </span>
+                  </button>
                 </div>
               )}
             </div>

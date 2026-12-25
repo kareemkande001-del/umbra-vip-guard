@@ -1,9 +1,16 @@
 import React, {useCallback, useEffect, useState} from 'react';
+import {AcademyFooter} from './components/AcademyFooter';
+import {AcademyNavbar} from './components/AcademyNavbar';
 import {ErrorBoundary} from './components/ErrorBoundary';
 import {Footer} from './components/Footer';
 import {Navbar} from './components/Navbar';
+import {AcademyPortalProvider} from './context/AcademyPortalContext';
 import {DEPARTMENTS, ROUTE_SEO} from './data/siteData';
 import {AboutPage} from './pages/AboutPage';
+import {AcademyAboutPage} from './pages/AcademyAboutPage';
+import {AcademyCoursesPage} from './pages/AcademyCoursesPage';
+import {AcademyHomePage} from './pages/AcademyHomePage';
+import {AdminDashboardPage} from './pages/AdminDashboardPage';
 import {AssessmentPage} from './pages/AssessmentPage';
 import {CareersPage} from './pages/CareersPage';
 import {ContactPage} from './pages/ContactPage';
@@ -11,10 +18,12 @@ import {DepartmentPage} from './pages/DepartmentPage';
 import {HomePage} from './pages/HomePage';
 import {PrivacyPolicyPage, TermsOfServicePage} from './pages/LegalPages';
 import {MartialArtsPage} from './pages/MartialArtsPage';
+import {PartnersPage} from './pages/PartnersPage';
 import {PortalPage} from './pages/PortalPage';
 import {RecruitmentPage} from './pages/RecruitmentPage';
 import {ServicesOverviewPage} from './pages/ServicesOverviewPage';
 import {StorePage} from './pages/StorePage';
+import {StudentDashboardPage} from './pages/StudentDashboardPage';
 
 function normalizePath(rawPath: string): string {
   const [withoutHash] = rawPath.split('#');
@@ -91,10 +100,42 @@ export default function App() {
     if (currentPath === '/store') {
       return <StorePage />;
     }
-    if (currentPath === '/training-academy' || currentPath === '/portal') {
+    if (currentPath === '/training-academy') {
+      return <AcademyHomePage onNavigate={navigate} />;
+    }
+    if (currentPath === '/training-academy/about') {
+      return <AcademyAboutPage onNavigate={navigate} />;
+    }
+    if (currentPath === '/training-academy/courses') {
+      return <AcademyCoursesPage onNavigate={navigate} />;
+    }
+    if (currentPath === '/training-academy/partners') {
+      return <PartnersPage onNavigate={navigate} context="academy" />;
+    }
+    if (
+      currentPath === '/training-academy/admin' ||
+      currentPath === '/training-academy/admin-dashboard'
+    ) {
       return (
         <ErrorBoundary>
-          <PortalPage />
+          <AdminDashboardPage onNavigate={navigate} />
+        </ErrorBoundary>
+      );
+    }
+    if (
+      currentPath === '/training-academy/dashboard' ||
+      currentPath === '/training-academy/student-dashboard'
+    ) {
+      return (
+        <ErrorBoundary>
+          <StudentDashboardPage onNavigate={navigate} />
+        </ErrorBoundary>
+      );
+    }
+    if (currentPath === '/training-academy/portal' || currentPath === '/portal') {
+      return (
+        <ErrorBoundary>
+          <PortalPage onNavigate={navigate} currentUrl={currentUrl} />
         </ErrorBoundary>
       );
     }
@@ -110,6 +151,9 @@ export default function App() {
     if (currentPath === '/request-assessment') {
       return <AssessmentPage />;
     }
+    if (currentPath === '/partners') {
+      return <PartnersPage onNavigate={navigate} context="main" />;
+    }
     if (currentPath === '/contact') {
       return <ContactPage />;
     }
@@ -122,11 +166,30 @@ export default function App() {
     return <HomePage onNavigate={navigate} />;
   };
 
+  const isAcademyRoute =
+    currentPath === '/training-academy' ||
+    currentPath.startsWith('/training-academy/') ||
+    currentPath === '/portal';
+
+  if (isAcademyRoute) {
+    return (
+      <AcademyPortalProvider>
+        <div className="min-h-screen flex flex-col bg-white text-[#101116]">
+          <AcademyNavbar currentPath={currentPath} onNavigate={navigate} />
+          <main className="flex-1">{renderPage()}</main>
+          <AcademyFooter onNavigate={navigate} />
+        </div>
+      </AcademyPortalProvider>
+    );
+  }
+
   return (
-    <div className="min-h-screen flex flex-col bg-white text-[#101116]">
-      <Navbar currentPath={currentPath} onNavigate={navigate} />
-      <main className="flex-1">{renderPage()}</main>
-      <Footer onNavigate={navigate} />
-    </div>
+    <AcademyPortalProvider>
+      <div className="min-h-screen flex flex-col bg-white text-[#101116]">
+        <Navbar currentPath={currentPath} onNavigate={navigate} />
+        <main className="flex-1">{renderPage()}</main>
+        <Footer onNavigate={navigate} />
+      </div>
+    </AcademyPortalProvider>
   );
 }

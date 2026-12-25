@@ -61,7 +61,7 @@ export const Navbar: React.FC<NavbarProps> = ({currentPath, onNavigate}) => {
         </a>
 
         {/* Zone 2: Concise single-line navigation links */}
-        <nav className="hidden xl:flex items-center gap-5 text-sm font-medium text-[#B8BEC9]" aria-label="Primary navigation">
+        <nav className="hidden xl:flex items-center gap-4 text-sm font-medium text-[#B8BEC9]" aria-label="Primary navigation">
           <a
             href="/"
             onClick={(e) => handleLinkClick(e, '/')}
@@ -209,13 +209,27 @@ export const Navbar: React.FC<NavbarProps> = ({currentPath, onNavigate}) => {
             href="/training-academy"
             onClick={(e) => handleLinkClick(e, '/training-academy')}
             className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors duration-150 ${
-              currentPath === '/training-academy' || currentPath === '/portal'
+              currentPath === '/training-academy' ||
+              currentPath.startsWith('/training-academy/') ||
+              currentPath === '/portal'
                 ? 'text-white border-[#C6A66B]'
                 : 'border-transparent hover:text-white hover:border-white/40'
             }`}
           >
             <GraduationCap className="w-4 h-4 text-[#C6A66B]" aria-hidden="true" />
             <span>Training Academy</span>
+          </a>
+
+          <a
+            href="/partners"
+            onClick={(e) => handleLinkClick(e, '/partners')}
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors duration-150 ${
+              currentPath === '/partners'
+                ? 'text-white border-[#C6A66B]'
+                : 'border-transparent hover:text-white hover:border-white/40'
+            }`}
+          >
+            Our Partners
           </a>
 
           <a
@@ -344,6 +358,13 @@ export const Navbar: React.FC<NavbarProps> = ({currentPath, onNavigate}) => {
               className="block px-3 py-3 rounded-md text-sm font-medium text-white hover:bg-[#171C2B]"
             >
               Recruitment
+            </a>
+            <a
+              href="/partners"
+              onClick={(e) => handleLinkClick(e, '/partners')}
+              className="block px-3 py-3 rounded-md text-sm font-medium text-white hover:bg-[#171C2B]"
+            >
+              Our Partners
             </a>
             <a
               href="/contact"

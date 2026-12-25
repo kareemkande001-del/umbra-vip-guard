@@ -17,7 +17,7 @@ Corporate website, Security Store, Martial Arts programme, and Training Academy 
 
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, Lucide Icons, jsPDF
 - **Backend**: Node.js, Express (`server.ts`)
-- **Database & Auth**: Firebase Firestore & Firebase Authentication (with `firestore.rules`)
+- **Database & Auth**: MongoDB (`MONGODB_URI`, Academy server backend with local JSON fallback when unset), plus optional Firebase Auth & Firestore integration
 
 ## Getting Started
 
@@ -42,6 +42,8 @@ Copy `.env.example` to `.env` and configure any optional server-side variables:
 - `APP_URL` — Public URL of the deployed application
 - `SUBMISSION_WEBHOOK_URL` — Optional webhook URL for form submissions
 - `PORTAL_ADMIN_PASSCODE` — Optional passcode for the Express-backed admin portal
+- `MONGODB_URI` — MongoDB connection string (e.g., MongoDB Atlas `mongodb+srv://...`) for the Training Academy database (server-side only; never commit secrets)
+- `MONGODB_DB_NAME` — Optional MongoDB database name for the Academy collections (defaults to `umbra_academy`)
 
 ## Contact
 

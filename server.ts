@@ -2,25 +2,39 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import {fileURLToPath} from 'node:url';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
+import {MongoClient, ServerApiVersion, type AnyBulkWriteOperation, type Db} from 'mongodb';
 import multer from 'multer';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const IS_VERCEL = Boolean(process.env.VERCEL);
 
 const ROOT_DIR = process.cwd();
-const DATA_DIR = path.resolve(ROOT_DIR, 'data');
+const DATA_DIR = IS_VERCEL ? path.resolve(os.tmpdir(), 'umbra-data') : path.resolve(ROOT_DIR, 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const SUBMISSIONS_FILE = path.resolve(DATA_DIR, 'submissions.json');
 const PORTAL_FILE = path.resolve(DATA_DIR, 'portal.json');
 
-fs.mkdirSync(DATA_DIR, {recursive: true});
-fs.mkdirSync(UPLOADS_DIR, {recursive: true});
+try {
+  fs.mkdirSync(DATA_DIR, {recursive: true});
+  fs.mkdirSync(UPLOADS_DIR, {recursive: true});
+} catch (fsErr) {
+  console.warn('Unable to initialize local data directories:', fsErr);
+}
 
 const SESSION_SECRET =
-  process.env.PORTAL_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+  process.env.PORTAL_SESSION_SECRET?.trim() ||
+  (process.env.MONGODB_URI?.trim()
+    ? crypto
+        .createHash('sha256')
+        .update(`umbra-session-v1::${process.env.MONGODB_URI.trim()}`)
+        .digest('hex')
+    : crypto.randomBytes(32).toString('hex'));
 
 interface SubmissionRecord {
   id: string;
@@ -46,6 +60,24 @@ interface StudentScheduleItem {
   instructor: string;
 }
 
+interface StudentAdmissionDocument {
+  id: string;
+  docType: string;
+  filename: string;
+  storedFilename: string;
+  url: string;
+  uploadedAt: string;
+}
+
+interface StudentEnrolledCourse {
+  code: string;
+  title: string;
+  feeNaira: number;
+  durationWeeks: number;
+  enrolledAt: string;
+  status: 'Enrolled' | 'In Progress' | 'Completed';
+}
+
 interface StudentRecord {
   id: string;
   studentId: string;
@@ -58,6 +90,13 @@ interface StudentRecord {
   status: 'Active' | 'On Hold' | 'Completed';
   clearanceStatus: 'Verified' | 'Pending Review';
   attendancePercent: number;
+  admissionStatus?: 'Draft' | 'Submitted' | 'Under Review' | 'Approved' | 'Rejected';
+  admissionStatement?: string;
+  admissionSubmittedAt?: string | null;
+  highestQualification?: string;
+  emergencyContact?: string;
+  admissionDocuments?: StudentAdmissionDocument[];
+  enrolledCourses?: StudentEnrolledCourse[];
   certificateApproved?: boolean;
   certificateNumber?: string | null;
   certificateApprovedAt?: string | null;
@@ -77,6 +116,9 @@ interface StudentRecord {
   paymentVerifiedAt?: string | null;
   paymentVerifiedBy?: string | null;
   passwordHash: string;
+  resetRequestedAt?: string | null;
+  resetCodeHash?: string | null;
+  resetCodeExpiresAt?: string | null;
   createdAt: string;
   lastLoginAt: string | null;
   modules: StudentModule[];
@@ -165,13 +207,65 @@ interface ExamSubmissionRecord {
   updatedAt: string;
 }
 
+interface AdminInviteRecord {
+  id: string;
+  label: string;
+  codeHash: string;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  usedAt: string | null;
+  usedByEmail: string | null;
+}
+
+interface AcademyCourseRecord {
+  id: string;
+  code: string;
+  title: string;
+  category: string;
+  durationWeeks: number;
+  feeNaira: number;
+  summary: string;
+  active: boolean;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface AcademyScheduleRecord {
+  id: string;
+  dateLabel: string;
+  title: string;
+  programmeTrack: string;
+  venue: string;
+  instructor: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+interface AcademyInstructorRecord {
+  id: string;
+  fullName: string;
+  specialty: string;
+  email: string;
+  phone: string;
+  assignedTracks: string[];
+  active: boolean;
+  createdAt: string;
+}
+
 interface PortalStore {
   admin: AdminCredentialRecord | null;
+  admins?: AdminCredentialRecord[];
+  adminInvites?: AdminInviteRecord[];
   students: StudentRecord[];
   loginLogs: LoginLogRecord[];
   customAssignments: AcademyAssignmentRecord[];
   assignmentSubmissions: AssignmentSubmissionRecord[];
   examSubmissions: ExamSubmissionRecord[];
+  customCourses?: AcademyCourseRecord[];
+  academySchedules?: AcademyScheduleRecord[];
+  academyInstructors?: AcademyInstructorRecord[];
 }
 
 interface SessionTokenPayload {
@@ -264,6 +358,31 @@ const COURSE_TRACK_DURATION_WEEKS: Record<string, number> = {
 function getCourseDurationWeeks(track: string): number {
   return COURSE_TRACK_DURATION_WEEKS[track] ?? 4;
 }
+
+const COURSE_TRACK_CODES: Record<string, string> = {
+  'Physical Security & Manned Guarding': 'UMB-101',
+  'Executive Protection & VIP Close Protection': 'UMB-201',
+  'Electronic Security & Control Room Operations': 'UMB-202',
+  'Investigative & Risk Intelligence': 'UMB-301',
+  'Cybersecurity Fundamentals for Security Officers': 'UMB-302',
+  'Event Security (Bouncers) & Crowd Management': 'UMB-104',
+  'Diplomatic Protocol & VIP Reception': 'UMB-204',
+  'Event Security & Diplomatic Protocol': 'UMB-204',
+  'Unarmed Combat Training': 'UMB-105',
+  'Obstacle Training': 'UMB-106',
+  'First Aid Training': 'UMB-107',
+  'Fire Training': 'UMB-108',
+  'Martial Arts Training (Karate, Kungfu, Taekwondo, Combat Jiu-Jitsu)': 'UMB-401',
+};
+
+const VALID_ADMISSION_DOC_TYPES = new Set([
+  'National ID / NIN',
+  'Academic Certificate',
+  'Birth Certificate',
+  'Guarantor Letter',
+  'Medical Fitness Note',
+  'Employment Reference',
+]);
 
 const STORE_SKU_PRICING: Record<string, {name: string; priceNaira: number}> = {
   'UMB-CAM-01': {name: 'Body-Worn HD Night-Vision Camera', priceNaira: 85000},
@@ -445,38 +564,184 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 }
 
 function readSubmissions(): SubmissionRecord[] {
+  if (submissionsCache) {
+    return submissionsCache;
+  }
   try {
     if (!fs.existsSync(SUBMISSIONS_FILE)) return [];
     const raw = fs.readFileSync(SUBMISSIONS_FILE, 'utf8');
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    const list = Array.isArray(parsed) ? parsed : [];
+    submissionsCache = list;
+    return list;
   } catch {
     return [];
   }
 }
 
 function saveSubmission(record: SubmissionRecord): void {
-  const existing = readSubmissions();
-  existing.push(record);
-  writeJsonAtomic(SUBMISSIONS_FILE, existing);
+  const existing = [...readSubmissions(), record];
+  submissionsCache = existing;
+  if (mongoConnected && mongoDb) {
+    const db = mongoDb;
+    mongoWriteQueue = mongoWriteQueue
+      .then(async () => {
+        await db
+          .collection<SubmissionRecord>(MONGO_COLLECTIONS.submissions)
+          .replaceOne({id: record.id} as never, structuredClone(record) as never, {upsert: true});
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : 'Unknown error';
+        console.error('MongoDB submission sync failed:', msg);
+      });
+  } else {
+    try {
+      writeJsonAtomic(SUBMISSIONS_FILE, existing);
+    } catch (err) {
+      console.warn('Unable to write local submissions file:', err);
+    }
+  }
 }
 
-function readPortalStore(): PortalStore {
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function extractDbNameFromMongoUri(uri: string): string {
+  try {
+    const afterHost = uri.replace(/^mongodb(\+srv)?:\/\//, '').split('?')[0];
+    const slashIdx = afterHost.indexOf('/');
+    if (slashIdx === -1) return '';
+    const candidate = decodeURIComponent(afterHost.slice(slashIdx + 1).trim());
+    return /^[a-zA-Z0-9_-]{1,64}$/.test(candidate) ? candidate : '';
+  } catch {
+    return '';
+  }
+}
+
+function getMongoRuntimeConfig() {
+  const uri = stripOuterQuotes(process.env.MONGODB_URI || '');
+  const username = stripOuterQuotes(process.env.MONGODB_USERNAME || '');
+  const password = stripOuterQuotes(process.env.MONGODB_PASSWORD || '');
+  const dbNameRaw = stripOuterQuotes(process.env.MONGODB_DB_NAME || '');
+  const dbName = /^[a-zA-Z0-9_-]{1,64}$/.test(dbNameRaw)
+    ? dbNameRaw
+    : extractDbNameFromMongoUri(uri) || 'umbra_academy';
+  return {uri, username, password, dbName};
+}
+
+const MONGO_COLLECTIONS = {
+  admin: 'academy_admin',
+  admins: 'academy_admins',
+  adminInvites: 'academy_admin_invites',
+  students: 'academy_students',
+  loginLogs: 'academy_login_logs',
+  customAssignments: 'academy_assignments',
+  assignmentSubmissions: 'academy_assignment_submissions',
+  examSubmissions: 'academy_exam_submissions',
+  customCourses: 'academy_courses',
+  academySchedules: 'academy_schedules',
+  academyInstructors: 'academy_instructors',
+  submissions: 'site_submissions',
+  uploads: 'academy_uploads',
+} as const;
+
+interface StoredUploadRecord {
+  id: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataBase64: string;
+  uploadedAt: string;
+}
+
+let mongoClient: MongoClient | null = null;
+let mongoDb: Db | null = null;
+let mongoConnected = false;
+let portalStoreCache: PortalStore | null = null;
+let submissionsCache: SubmissionRecord[] | null = null;
+let lastMongoRefreshAt = 0;
+let mongoWriteQueue: Promise<void> = Promise.resolve();
+
+function createEmptyPortalStore(): PortalStore {
+  return {
+    admin: null,
+    admins: [],
+    adminInvites: [],
+    students: [],
+    loginLogs: [],
+    customAssignments: [],
+    assignmentSubmissions: [],
+    examSubmissions: [],
+    customCourses: [],
+    academySchedules: [],
+    academyInstructors: [],
+  };
+}
+
+function getAllAdmins(store: PortalStore): AdminCredentialRecord[] {
+  const byId = new Map<string, AdminCredentialRecord>();
+  if (Array.isArray(store.admins)) {
+    for (const adm of store.admins) {
+      if (adm && typeof adm.id === 'string' && typeof adm.email === 'string') {
+        byId.set(adm.id, adm);
+      }
+    }
+  }
+  if (store.admin && typeof store.admin.id === 'string' && !byId.has(store.admin.id)) {
+    byId.set(store.admin.id, store.admin);
+  }
+  return Array.from(byId.values());
+}
+
+function sanitizeAdminForClient(adm: AdminCredentialRecord) {
+  return {
+    id: adm.id,
+    fullName: adm.fullName,
+    email: adm.email,
+    createdAt: adm.createdAt,
+    lastLoginAt: adm.lastLoginAt,
+  };
+}
+
+function sanitizeInviteForClient(inv: AdminInviteRecord) {
+  return {
+    id: inv.id,
+    label: inv.label,
+    createdBy: inv.createdBy,
+    createdAt: inv.createdAt,
+    expiresAt: inv.expiresAt,
+    usedAt: inv.usedAt,
+    usedByEmail: inv.usedByEmail,
+    status: inv.usedAt
+      ? 'Used'
+      : Date.parse(inv.expiresAt) <= Date.now()
+        ? 'Expired'
+        : 'Active',
+  };
+}
+
+function readLocalPortalStoreFile(): PortalStore {
   try {
     if (!fs.existsSync(PORTAL_FILE)) {
-      return {
-        admin: null,
-        students: [],
-        loginLogs: [],
-        customAssignments: [],
-        assignmentSubmissions: [],
-        examSubmissions: [],
-      };
+      return createEmptyPortalStore();
     }
     const raw = fs.readFileSync(PORTAL_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Partial<PortalStore>;
+    const legacyAdmin = parsed.admin ?? null;
+    const adminsList = Array.isArray(parsed.admins) ? parsed.admins : legacyAdmin ? [legacyAdmin] : [];
     return {
-      admin: parsed.admin ?? null,
+      admin: legacyAdmin ?? adminsList[0] ?? null,
+      admins: adminsList,
+      adminInvites: Array.isArray(parsed.adminInvites) ? parsed.adminInvites : [],
       students: Array.isArray(parsed.students) ? parsed.students : [],
       loginLogs: Array.isArray(parsed.loginLogs) ? parsed.loginLogs : [],
       customAssignments: Array.isArray(parsed.customAssignments) ? parsed.customAssignments : [],
@@ -486,19 +751,500 @@ function readPortalStore(): PortalStore {
       examSubmissions: Array.isArray(parsed.examSubmissions) ? parsed.examSubmissions : [],
     };
   } catch {
-    return {
-      admin: null,
-      students: [],
-      loginLogs: [],
-      customAssignments: [],
-      assignmentSubmissions: [],
-      examSubmissions: [],
-    };
+    return createEmptyPortalStore();
   }
 }
 
+function stripMongoId<T extends object>(doc: T & {_id?: unknown}): T {
+  const {_id: _ignored, ...rest} = doc;
+  return rest as T;
+}
+
+function clonePortalStore(store: PortalStore): PortalStore {
+  return structuredClone(store);
+}
+
+async function syncCollectionById<T extends {id: string}>(
+  db: Db,
+  collectionName: string,
+  items: T[],
+): Promise<void> {
+  const col = db.collection<T>(collectionName);
+  const validIds: string[] = [];
+  const ops: AnyBulkWriteOperation<T>[] = [];
+
+  for (const item of items) {
+    if (!item || typeof item.id !== 'string' || item.id.length === 0) continue;
+    validIds.push(item.id);
+    ops.push({
+      replaceOne: {
+        filter: {id: item.id} as never,
+        replacement: structuredClone(item) as never,
+        upsert: true,
+      },
+    });
+  }
+
+  if (ops.length > 0) {
+    await col.bulkWrite(ops, {ordered: false});
+  }
+
+  if (validIds.length === 0) {
+    await col.deleteMany({});
+  } else {
+    await col.deleteMany({id: {$nin: validIds}} as never);
+  }
+}
+
+async function persistPortalStoreToMongo(db: Db, snapshot: PortalStore): Promise<void> {
+  const allAdmins = getAllAdmins(snapshot);
+  const primaryAdmin = allAdmins[0] ?? null;
+  const adminCol = db.collection<AdminCredentialRecord>(MONGO_COLLECTIONS.admin);
+  if (primaryAdmin) {
+    await adminCol.replaceOne(
+      {id: primaryAdmin.id} as never,
+      structuredClone(primaryAdmin) as never,
+      {upsert: true},
+    );
+    await adminCol.deleteMany({id: {$ne: primaryAdmin.id}} as never);
+  } else {
+    await adminCol.deleteMany({});
+  }
+
+  await Promise.all([
+    syncCollectionById(db, MONGO_COLLECTIONS.admins, allAdmins),
+    syncCollectionById(db, MONGO_COLLECTIONS.adminInvites, snapshot.adminInvites ?? []),
+    syncCollectionById(db, MONGO_COLLECTIONS.students, snapshot.students),
+    syncCollectionById(db, MONGO_COLLECTIONS.loginLogs, snapshot.loginLogs.slice(0, 500)),
+    syncCollectionById(db, MONGO_COLLECTIONS.customAssignments, snapshot.customAssignments),
+    syncCollectionById(
+      db,
+      MONGO_COLLECTIONS.assignmentSubmissions,
+      snapshot.assignmentSubmissions,
+    ),
+    syncCollectionById(db, MONGO_COLLECTIONS.examSubmissions, snapshot.examSubmissions),
+    syncCollectionById(db, MONGO_COLLECTIONS.customCourses, snapshot.customCourses ?? []),
+    syncCollectionById(db, MONGO_COLLECTIONS.academySchedules, snapshot.academySchedules ?? []),
+    syncCollectionById(db, MONGO_COLLECTIONS.academyInstructors, snapshot.academyInstructors ?? []),
+  ]);
+}
+
+function enqueueMongoSync(snapshot: PortalStore): void {
+  const db = mongoDb;
+  if (!db || !mongoConnected) return;
+  mongoWriteQueue = mongoWriteQueue
+    .then(() => persistPortalStoreToMongo(db, snapshot))
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      console.error('MongoDB Academy sync failed:', msg);
+    });
+}
+
+let lastMongoAttemptAt = 0;
+let mongoConnectPromise: Promise<void> | null = null;
+const MONGO_RECONNECT_COOLDOWN_MS = 60_000;
+
+function formatMongoConnectionError(err: unknown, authSourceLabel = 'MONGODB_URI'): string {
+  const raw = err instanceof Error ? err.message : 'Connection failed';
+  if (/SSL alert number 80|tlsv1 alert internal error/i.test(raw)) {
+    return 'Atlas rejected the TLS handshake (SSL alert 80). Verify your server IP (or 0.0.0.0/0) is allowed in MongoDB Atlas -> Network Access and confirm the cluster is active.';
+  }
+  if (/bad auth|Authentication failed/i.test(raw)) {
+    if (authSourceLabel === 'embedded URI credentials') {
+      return 'Atlas rejected the username or password embedded inside MONGODB_URI. Confirm the Database Access user/password matches exactly (no spaces or Atlas website login) and URL-encode any special characters.';
+    }
+    return 'Atlas rejected MONGODB_USERNAME / MONGODB_PASSWORD. Confirm the Database Access user/password matches exactly and has Read and Write permissions.';
+  }
+  if (/ServerSelectionError|timed out|ECONNREFUSED|ENOTFOUND/i.test(raw)) {
+    return 'Unable to reach MongoDB Atlas cluster. Check MONGODB_URI and Atlas Network Access rules.';
+  }
+  return raw.split('\n')[0].slice(0, 220);
+}
+
+async function initMongoAcademyStore(isRetry = false): Promise<void> {
+  if (mongoConnectPromise) {
+    return mongoConnectPromise;
+  }
+
+  const run = async (): Promise<void> => {
+    const localFallback = portalStoreCache ?? readLocalPortalStoreFile();
+    if (!portalStoreCache) {
+      portalStoreCache = localFallback;
+    }
+
+    const {uri: mongoUri, username: mongoUsername, password: mongoPassword, dbName: mongoDbName} =
+      getMongoRuntimeConfig();
+
+    if (!mongoUri) {
+      if (!isRetry) {
+        console.warn(
+          'MONGODB_URI is not set — Umbra Academy is using local JSON fallback until MONGODB_URI is configured.',
+        );
+      }
+      return;
+    }
+
+    if (!mongoUri.startsWith('mongodb://') && !mongoUri.startsWith('mongodb+srv://')) {
+      if (!isRetry) {
+        console.warn('MONGODB_URI must start with mongodb:// or mongodb+srv://; using local JSON fallback.');
+      }
+      return;
+    }
+
+    if (/<(?:db_)?password>|<username>/i.test(mongoUri)) {
+      if (!isRetry) {
+        console.warn(
+          'MONGODB_URI still contains a placeholder (<db_password> or <username>). Replace it in Settings -> Secrets with your real Atlas credentials.',
+        );
+      }
+      return;
+    }
+
+    lastMongoAttemptAt = Date.now();
+    let client: MongoClient | null = null;
+    let authSourceLabel = 'embedded URI credentials';
+
+    const stripCredsFromUri = (uri: string): string =>
+      uri.replace(/^(mongodb(?:\+srv)?:\/\/)[^/@]+:[^/@]+@/, '$1');
+
+    const getSafeAuthDiagnostics = (uri: string, hasSeparateCreds: boolean): string => {
+      const m = /^mongodb(?:\+srv)?:\/\/([^/@]+):([^/@]+)@/.exec(uri);
+      const userPart = m?.[1] ?? '';
+      const passPart = m?.[2] ?? '';
+      const hasSpace = /\s|%20/i.test(userPart) || /\s|%20/i.test(passPart);
+      const hasUnencodedSpecial = /[?#[\]@]/.test(passPart);
+      const passHasPercent = /%[0-9a-f]{2}/i.test(passPart);
+      return `db=${mongoDbName}, separateCreds=${hasSeparateCreds ? 'yes' : 'no'}, credsHasSpace=${hasSpace ? 'yes' : 'no'}, unencodedSpecial=${hasUnencodedSpecial ? 'yes' : 'no'}, percentEncoded=${passHasPercent ? 'yes' : 'no'}`;
+    };
+
+    const connectAttempt = async (
+      targetUri: string,
+      opts: ConstructorParameters<typeof MongoClient>[1],
+    ): Promise<MongoClient> => {
+      const c = new MongoClient(targetUri, opts);
+      try {
+        await c.connect();
+        await c.db(mongoDbName).command({ping: 1});
+        return c;
+      } catch (e) {
+        try {
+          await c.close();
+        } catch {
+          // ignore close errors on failed handshake
+        }
+        throw e;
+      }
+    };
+
+    try {
+      const isSrv = mongoUri.startsWith('mongodb+srv://');
+      const uriHasCreds = /^mongodb(\+srv)?:\/\/[^/@]+:[^/@]+@/.test(mongoUri);
+      const uriHasAuthSource = /[?&]authSource=/i.test(mongoUri);
+      const hasSeparateCreds = Boolean(mongoUsername && mongoPassword);
+      const baseOptions: ConstructorParameters<typeof MongoClient>[1] = {
+        serverSelectionTimeoutMS: 8000,
+        connectTimeoutMS: 8000,
+        maxPoolSize: 10,
+        ignoreUndefined: true,
+        family: 4,
+        autoSelectFamily: false,
+        serverApi: {version: ServerApiVersion.v1},
+      };
+      if (isSrv) {
+        baseOptions.tls = true;
+      }
+      if (!uriHasCreds && hasSeparateCreds) {
+        authSourceLabel = 'MONGODB_USERNAME/MONGODB_PASSWORD';
+        baseOptions.auth = {
+          username: mongoUsername,
+          password: mongoPassword,
+        };
+      }
+      if (!uriHasAuthSource && (isSrv || baseOptions.auth)) {
+        baseOptions.authSource = 'admin';
+      }
+
+      try {
+        client = await connectAttempt(mongoUri, baseOptions);
+      } catch (primaryErr: unknown) {
+        const primaryMsg = primaryErr instanceof Error ? primaryErr.message : '';
+        if (
+          uriHasCreds &&
+          hasSeparateCreds &&
+          /bad auth|Authentication failed/i.test(primaryMsg)
+        ) {
+          authSourceLabel = 'MONGODB_USERNAME/MONGODB_PASSWORD (fallback)';
+          const fallbackOptions: ConstructorParameters<typeof MongoClient>[1] = {
+            ...baseOptions,
+            auth: {username: mongoUsername, password: mongoPassword},
+          };
+          if (!uriHasAuthSource) {
+            fallbackOptions.authSource = 'admin';
+          }
+          client = await connectAttempt(stripCredsFromUri(mongoUri), fallbackOptions);
+        } else {
+          throw primaryErr;
+        }
+      }
+
+      const db = client.db(mongoDbName);
+      mongoClient = client;
+      mongoDb = db;
+      mongoConnected = true;
+
+    // Ensure idempotent unique/lookup indexes
+    await Promise.allSettled([
+      db.collection(MONGO_COLLECTIONS.admin).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.admins).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.admins).createIndex({email: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.adminInvites).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.students).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.students).createIndex({email: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.students).createIndex({studentId: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.loginLogs).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.loginLogs).createIndex({timestamp: -1}),
+      db.collection(MONGO_COLLECTIONS.customAssignments).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.assignmentSubmissions).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.examSubmissions).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.customCourses).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.academySchedules).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.academyInstructors).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.submissions).createIndex({id: 1}, {unique: true}),
+      db.collection(MONGO_COLLECTIONS.uploads).createIndex({id: 1}, {unique: true}),
+    ]);
+
+    const [
+      adminDoc,
+      adminDocs,
+      adminInviteDocs,
+      studentsDocs,
+      loginLogDocs,
+      assignmentDocs,
+      assignmentSubmissionDocs,
+      examSubmissionDocs,
+      customCourseDocs,
+      scheduleDocs,
+      instructorDocs,
+      submissionDocs,
+    ] = await Promise.all([
+      db.collection<AdminCredentialRecord>(MONGO_COLLECTIONS.admin).findOne({}),
+      db.collection<AdminCredentialRecord>(MONGO_COLLECTIONS.admins).find({}).toArray(),
+      db.collection<AdminInviteRecord>(MONGO_COLLECTIONS.adminInvites).find({}).toArray(),
+      db.collection<StudentRecord>(MONGO_COLLECTIONS.students).find({}).toArray(),
+      db
+        .collection<LoginLogRecord>(MONGO_COLLECTIONS.loginLogs)
+        .find({})
+        .sort({timestamp: -1})
+        .limit(500)
+        .toArray(),
+      db.collection<AcademyAssignmentRecord>(MONGO_COLLECTIONS.customAssignments).find({}).toArray(),
+      db
+        .collection<AssignmentSubmissionRecord>(MONGO_COLLECTIONS.assignmentSubmissions)
+        .find({})
+        .toArray(),
+      db.collection<ExamSubmissionRecord>(MONGO_COLLECTIONS.examSubmissions).find({}).toArray(),
+      db.collection<AcademyCourseRecord>(MONGO_COLLECTIONS.customCourses).find({}).toArray(),
+      db.collection<AcademyScheduleRecord>(MONGO_COLLECTIONS.academySchedules).find({}).toArray(),
+      db.collection<AcademyInstructorRecord>(MONGO_COLLECTIONS.academyInstructors).find({}).toArray(),
+      db
+        .collection<SubmissionRecord>(MONGO_COLLECTIONS.submissions)
+        .find({})
+        .sort({receivedAt: 1})
+        .limit(500)
+        .toArray(),
+    ]);
+
+    const primaryAdmin = adminDoc ? stripMongoId(adminDoc) : null;
+    const mappedAdmins = adminDocs.map(stripMongoId);
+    const mergedAdmins =
+      mappedAdmins.length > 0 ? mappedAdmins : primaryAdmin ? [primaryAdmin] : [];
+    const mongoStore: PortalStore = {
+      admin: primaryAdmin ?? mergedAdmins[0] ?? null,
+      admins: mergedAdmins,
+      adminInvites: adminInviteDocs.map(stripMongoId),
+      students: studentsDocs.map(stripMongoId),
+      loginLogs: loginLogDocs.map(stripMongoId),
+      customAssignments: assignmentDocs.map(stripMongoId),
+      assignmentSubmissions: assignmentSubmissionDocs.map(stripMongoId),
+      examSubmissions: examSubmissionDocs.map(stripMongoId),
+      customCourses: customCourseDocs.map(stripMongoId),
+      academySchedules: scheduleDocs.map(stripMongoId),
+      academyInstructors: instructorDocs.map(stripMongoId),
+    };
+
+    const mongoIsEmpty =
+      !mongoStore.admin &&
+      mergedAdmins.length === 0 &&
+      mongoStore.students.length === 0 &&
+      mongoStore.customAssignments.length === 0 &&
+      mongoStore.assignmentSubmissions.length === 0 &&
+      mongoStore.examSubmissions.length === 0;
+    const localHasData =
+      getAllAdmins(localFallback).length > 0 ||
+      localFallback.students.length > 0 ||
+      localFallback.customAssignments.length > 0 ||
+      localFallback.assignmentSubmissions.length > 0 ||
+      localFallback.examSubmissions.length > 0;
+
+    if (mongoIsEmpty && localHasData) {
+      await persistPortalStoreToMongo(db, localFallback);
+      portalStoreCache = clonePortalStore(localFallback);
+      console.log(`MongoDB Academy connected (${mongoDbName}) and seeded from existing local data.`);
+    } else {
+      portalStoreCache = mongoStore;
+      console.log(`MongoDB Academy connected (${mongoDbName}) with ${mongoStore.students.length} students.`);
+    }
+    submissionsCache = submissionDocs.map(stripMongoId);
+    lastMongoRefreshAt = Date.now();
+    } catch (err: unknown) {
+      if (client) {
+        try {
+          await client.close();
+        } catch {
+          // ignore close errors on failed handshake
+        }
+      }
+      const friendlyMsg = formatMongoConnectionError(err, authSourceLabel);
+      if (!isRetry) {
+        const diag = getSafeAuthDiagnostics(mongoUri, Boolean(mongoUsername && mongoPassword));
+        console.warn(
+          `MongoDB Academy unavailable (${authSourceLabel}): ${friendlyMsg} [${diag}] Using local JSON fallback for now.`,
+        );
+      }
+      mongoClient = null;
+      mongoDb = null;
+      mongoConnected = false;
+      portalStoreCache = localFallback;
+    }
+  };
+
+  mongoConnectPromise = run().finally(() => {
+    mongoConnectPromise = null;
+  });
+  return mongoConnectPromise;
+}
+
+async function refreshMongoCacheIfServerless(): Promise<void> {
+  if (!IS_VERCEL) return;
+  const {uri} = getMongoRuntimeConfig();
+  if (!uri) return;
+  if (!mongoConnected || !mongoDb) {
+    await initMongoAcademyStore();
+    return;
+  }
+  if (Date.now() - lastMongoRefreshAt < 1500) return;
+  await mongoWriteQueue;
+  try {
+    const db = mongoDb;
+    const [
+      adminDoc,
+      adminDocs,
+      adminInviteDocs,
+      studentsDocs,
+      loginLogDocs,
+      assignmentDocs,
+      assignmentSubmissionDocs,
+      examSubmissionDocs,
+      customCourseDocs,
+      scheduleDocs,
+      instructorDocs,
+      submissionDocs,
+    ] = await Promise.all([
+      db.collection<AdminCredentialRecord>(MONGO_COLLECTIONS.admin).findOne({}),
+      db.collection<AdminCredentialRecord>(MONGO_COLLECTIONS.admins).find({}).toArray(),
+      db.collection<AdminInviteRecord>(MONGO_COLLECTIONS.adminInvites).find({}).toArray(),
+      db.collection<StudentRecord>(MONGO_COLLECTIONS.students).find({}).toArray(),
+      db
+        .collection<LoginLogRecord>(MONGO_COLLECTIONS.loginLogs)
+        .find({})
+        .sort({timestamp: -1})
+        .limit(500)
+        .toArray(),
+      db.collection<AcademyAssignmentRecord>(MONGO_COLLECTIONS.customAssignments).find({}).toArray(),
+      db
+        .collection<AssignmentSubmissionRecord>(MONGO_COLLECTIONS.assignmentSubmissions)
+        .find({})
+        .toArray(),
+      db.collection<ExamSubmissionRecord>(MONGO_COLLECTIONS.examSubmissions).find({}).toArray(),
+      db.collection<AcademyCourseRecord>(MONGO_COLLECTIONS.customCourses).find({}).toArray(),
+      db.collection<AcademyScheduleRecord>(MONGO_COLLECTIONS.academySchedules).find({}).toArray(),
+      db.collection<AcademyInstructorRecord>(MONGO_COLLECTIONS.academyInstructors).find({}).toArray(),
+      db
+        .collection<SubmissionRecord>(MONGO_COLLECTIONS.submissions)
+        .find({})
+        .sort({receivedAt: 1})
+        .limit(500)
+        .toArray(),
+    ]);
+    const primaryAdmin = adminDoc ? stripMongoId(adminDoc) : null;
+    const mappedAdmins = adminDocs.map(stripMongoId);
+    const mergedAdmins =
+      mappedAdmins.length > 0 ? mappedAdmins : primaryAdmin ? [primaryAdmin] : [];
+    portalStoreCache = {
+      admin: primaryAdmin ?? mergedAdmins[0] ?? null,
+      admins: mergedAdmins,
+      adminInvites: adminInviteDocs.map(stripMongoId),
+      students: studentsDocs.map(stripMongoId),
+      loginLogs: loginLogDocs.map(stripMongoId),
+      customAssignments: assignmentDocs.map(stripMongoId),
+      assignmentSubmissions: assignmentSubmissionDocs.map(stripMongoId),
+      examSubmissions: examSubmissionDocs.map(stripMongoId),
+      customCourses: customCourseDocs.map(stripMongoId),
+      academySchedules: scheduleDocs.map(stripMongoId),
+      academyInstructors: instructorDocs.map(stripMongoId),
+    };
+    submissionsCache = submissionDocs.map(stripMongoId);
+    lastMongoRefreshAt = Date.now();
+  } catch (err) {
+    console.warn('MongoDB serverless refresh warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function flushMongoWrites(): Promise<void> {
+  try {
+    await mongoWriteQueue;
+  } catch {
+    // individual writes log their own errors
+  }
+}
+
+function tryReconnectMongoIfNeeded(): void {
+  const {uri} = getMongoRuntimeConfig();
+  if (!uri || mongoConnected || mongoConnectPromise) return;
+  if (Date.now() - lastMongoAttemptAt < MONGO_RECONNECT_COOLDOWN_MS) return;
+  void initMongoAcademyStore(true);
+}
+
+async function closeMongoAcademyStore(): Promise<void> {
+  await mongoWriteQueue;
+  if (mongoClient) {
+    try {
+      await mongoClient.close();
+    } catch {
+      // ignore close errors during shutdown
+    } finally {
+      mongoClient = null;
+      mongoDb = null;
+      mongoConnected = false;
+    }
+  }
+}
+
+function readPortalStore(): PortalStore {
+  if (!portalStoreCache) {
+    portalStoreCache = readLocalPortalStoreFile();
+  }
+  return clonePortalStore(portalStoreCache);
+}
+
 function savePortalStore(store: PortalStore): void {
-  writeJsonAtomic(PORTAL_FILE, store);
+  const snapshot = clonePortalStore(store);
+  portalStoreCache = snapshot;
+  if (mongoConnected && mongoDb) {
+    enqueueMongoSync(snapshot);
+  } else {
+    writeJsonAtomic(PORTAL_FILE, snapshot);
+  }
 }
 
 function appendLoginLog(
@@ -550,37 +1296,21 @@ function createStarterModules(track: string): StudentModule[] {
   ];
 }
 
-function createStarterSchedule(track: string): StudentScheduleItem[] {
-  return [
-    {
-      id: 'sch-1',
-      dateLabel: 'Week 1 · Mon–Fri · 09:00 WAT',
-      title: `${track} Orientation, Ethics & Post Orders`,
-      venue: 'Area 10 Briefing Room A, Garki, Abuja',
-      instructor: 'Operations Lead Instructor',
-    },
-    {
-      id: 'sch-2',
-      dateLabel: 'Week 2 · Mon–Fri · 09:00 WAT',
-      title: 'Core Field Operations, Patrols & Radio Protocol',
-      venue: 'Operations Simulation Suite, Abuja',
-      instructor: 'Senior Field Supervisor',
-    },
-    {
-      id: 'sch-3',
-      dateLabel: 'Week 3 · Mon–Fri · 09:00 WAT',
-      title: 'SOC Surveillance, Access Verification & Incident Logs',
-      venue: 'SOC Monitoring & Control Lab, Abuja',
-      instructor: 'Electronic & Intelligence Lead',
-    },
-    {
-      id: 'sch-4',
-      dateLabel: 'Week 4 · Mon–Fri · 09:00 WAT',
-      title: 'Emergency Drills & Final Evaluation',
-      venue: 'Garki Operations Courtyard, Abuja',
-      instructor: 'Assessment Panel',
-    },
-  ];
+function createStarterSchedule(track: string, store?: PortalStore): StudentScheduleItem[] {
+  const published = Array.isArray(store?.academySchedules) ? store!.academySchedules : [];
+  return published
+    .filter(
+      (s) =>
+        s.programmeTrack === 'All Programmes' ||
+        s.programmeTrack.toLowerCase() === track.toLowerCase(),
+    )
+    .map((s) => ({
+      id: s.id,
+      dateLabel: s.dateLabel,
+      title: s.title,
+      venue: s.venue,
+      instructor: s.instructor,
+    }));
 }
 
 function sanitizeStudentForClient(student: StudentRecord) {
@@ -588,11 +1318,64 @@ function sanitizeStudentForClient(student: StudentRecord) {
     passwordHash: _hidden,
     passportStoredFilename: _hiddenPassport,
     paymentReceiptStoredFilename: _hiddenReceipt,
+    resetCodeHash: _hiddenResetHash,
+    resetCodeExpiresAt: _hiddenResetExpiry,
+    admissionDocuments: rawDocs,
+    enrolledCourses: rawCourses,
     ...rest
   } = student;
+  const hasActiveResetCode = Boolean(
+    student.resetCodeHash &&
+      student.resetCodeExpiresAt &&
+      Date.parse(student.resetCodeExpiresAt) > Date.now(),
+  );
+  const safeDocs = (Array.isArray(rawDocs) ? rawDocs : []).map((doc) => ({
+    id: doc.id,
+    docType: doc.docType,
+    filename: doc.filename,
+    url: doc.url,
+    uploadedAt: doc.uploadedAt,
+  }));
+  const primaryDurationWeeks = rest.durationWeeks || getCourseDurationWeeks(rest.programmeTrack);
+  const primaryFeeNaira =
+    typeof rest.courseFeeNaira === 'number' && rest.courseFeeNaira > 0
+      ? rest.courseFeeNaira
+      : getCourseFeeNaira(rest.programmeTrack);
+  const safeCourses =
+    Array.isArray(rawCourses) && rawCourses.length > 0
+      ? rawCourses
+      : [
+          {
+            code: COURSE_TRACK_CODES[rest.programmeTrack] ?? 'UMB-100',
+            title: rest.programmeTrack,
+            feeNaira: primaryFeeNaira,
+            durationWeeks: primaryDurationWeeks,
+            enrolledAt: rest.createdAt,
+            status:
+              rest.status === 'Completed'
+                ? ('Completed' as const)
+                : rest.paymentStatus === 'Paid'
+                  ? ('In Progress' as const)
+                  : ('Enrolled' as const),
+          },
+        ];
+  const derivedAdmissionStatus: NonNullable<StudentRecord['admissionStatus']> =
+    rest.admissionStatus ??
+    (rest.clearanceStatus === 'Verified' || rest.paymentStatus === 'Paid'
+      ? 'Approved'
+      : rest.admissionSubmittedAt
+        ? 'Submitted'
+        : 'Draft');
   return {
     ...rest,
-    durationWeeks: rest.durationWeeks || getCourseDurationWeeks(rest.programmeTrack),
+    durationWeeks: primaryDurationWeeks,
+    admissionStatus: derivedAdmissionStatus,
+    admissionStatement: rest.admissionStatement ?? '',
+    admissionSubmittedAt: rest.admissionSubmittedAt ?? null,
+    highestQualification: rest.highestQualification ?? '',
+    emergencyContact: rest.emergencyContact ?? '',
+    admissionDocuments: safeDocs,
+    enrolledCourses: safeCourses,
     certificateApproved: Boolean(rest.certificateApproved),
     certificateNumber: rest.certificateNumber ?? null,
     certificateApprovedAt: rest.certificateApprovedAt ?? null,
@@ -600,10 +1383,7 @@ function sanitizeStudentForClient(student: StudentRecord) {
     passportUrl: rest.passportUrl ?? null,
     passportFilename: rest.passportFilename ?? null,
     passportUploadedAt: rest.passportUploadedAt ?? null,
-    courseFeeNaira:
-      typeof rest.courseFeeNaira === 'number' && rest.courseFeeNaira > 0
-        ? rest.courseFeeNaira
-        : getCourseFeeNaira(rest.programmeTrack),
+    courseFeeNaira: primaryFeeNaira,
     paymentStatus: rest.paymentStatus ?? 'Pending Payment',
     paymentMethod: rest.paymentMethod ?? null,
     paymentReference: rest.paymentReference ?? null,
@@ -612,7 +1392,13 @@ function sanitizeStudentForClient(student: StudentRecord) {
     paymentSubmittedAt: rest.paymentSubmittedAt ?? null,
     paymentVerifiedAt: rest.paymentVerifiedAt ?? null,
     paymentVerifiedBy: rest.paymentVerifiedBy ?? null,
+    resetRequestedAt: rest.resetRequestedAt ?? null,
+    hasActiveResetCode,
   };
+}
+
+function getConfiguredWebhookUrl(): string {
+  return stripOuterQuotes(process.env.SUBMISSION_WEBHOOK_URL || '');
 }
 
 function isSafeWebhookUrl(rawUrl: string): boolean {
@@ -623,10 +1409,16 @@ function isSafeWebhookUrl(rawUrl: string): boolean {
     if (
       host === 'localhost' ||
       host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
       host === '::1' ||
+      host === '[::1]' ||
       host === '169.254.169.254' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
       host.startsWith('10.') ||
       host.startsWith('192.168.') ||
+      host.startsWith('127.') ||
+      host.startsWith('169.254.') ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(host)
     ) {
       return false;
@@ -637,23 +1429,111 @@ function isSafeWebhookUrl(rawUrl: string): boolean {
   }
 }
 
-async function notifyWebhook(record: SubmissionRecord): Promise<void> {
-  const webhookUrl = process.env.SUBMISSION_WEBHOOK_URL?.trim();
-  if (!webhookUrl || !isSafeWebhookUrl(webhookUrl)) return;
-  try {
-    await fetch(webhookUrl, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        referenceId: record.id,
-        type: record.type,
-        receivedAt: record.receivedAt,
-      }),
-      signal: AbortSignal.timeout(4000),
-    });
-  } catch {
-    // Non-blocking notification failure does not drop persisted record
+function buildWebhookPayload(webhookUrl: string, record: SubmissionRecord): Record<string, unknown> {
+  const safePayload: Record<string, string | number | boolean> = {};
+  const blockedKeys = /filename|filepath|path|hash|token|secret|password|honeypot/i;
+  for (const [key, value] of Object.entries(record.payload || {})) {
+    if (blockedKeys.test(key)) continue;
+    if (typeof value === 'string') {
+      safePayload[key] = value.slice(0, 300);
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      safePayload[key] = value;
+    }
   }
+
+  const label =
+    record.type === 'assessment'
+      ? 'Security Risk Assessment'
+      : record.type === 'career'
+        ? 'Career Application'
+        : record.type === 'store-order'
+          ? 'Security Store Order'
+          : 'Contact Enquiry';
+
+  const sender =
+    typeof safePayload.fullName === 'string' && safePayload.fullName
+      ? safePayload.fullName
+      : typeof safePayload.name === 'string' && safePayload.name
+        ? safePayload.name
+        : typeof safePayload.buyerName === 'string' && safePayload.buyerName
+          ? safePayload.buyerName
+          : '';
+  const contact =
+    typeof safePayload.email === 'string' && safePayload.email
+      ? safePayload.email
+      : typeof safePayload.phone === 'string' && safePayload.phone
+        ? safePayload.phone
+        : '';
+
+  const headlineParts = [`[UMBRA ${label}]`, record.id];
+  if (sender) headlineParts.push(`— ${sender}`);
+  if (contact) headlineParts.push(`(${contact})`);
+  const summaryLine = headlineParts.join(' ');
+
+  let host = '';
+  let pathname = '';
+  try {
+    const parsed = new URL(webhookUrl);
+    host = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname.toLowerCase();
+  } catch {
+    // validated before calling
+  }
+
+  if (host === 'hooks.slack.com') {
+    return {text: summaryLine};
+  }
+  if (
+    (host === 'discord.com' || host === 'discordapp.com' || host.endsWith('.discord.com')) &&
+    pathname.startsWith('/api/webhooks/')
+  ) {
+    return {content: summaryLine.slice(0, 1900)};
+  }
+
+  return {
+    event: 'submission.created',
+    referenceId: record.id,
+    type: record.type,
+    label,
+    receivedAt: record.receivedAt,
+    summary: summaryLine,
+    fields: safePayload,
+  };
+}
+
+async function sendWebhookRequest(
+  record: SubmissionRecord,
+): Promise<{sent: boolean; status?: number; reason?: string}> {
+  const webhookUrl = getConfiguredWebhookUrl();
+  if (!webhookUrl) {
+    return {sent: false, reason: 'SUBMISSION_WEBHOOK_URL is not configured.'};
+  }
+  if (!isSafeWebhookUrl(webhookUrl)) {
+    console.warn('SUBMISSION_WEBHOOK_URL skipped: must be a valid public HTTPS URL.');
+    return {sent: false, reason: 'SUBMISSION_WEBHOOK_URL must be a valid public HTTPS URL.'};
+  }
+  try {
+    const body = buildWebhookPayload(webhookUrl, record);
+    const resp = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) {
+      console.warn(`SUBMISSION_WEBHOOK_URL returned HTTP ${resp.status}.`);
+      return {sent: false, status: resp.status, reason: `Webhook returned HTTP ${resp.status}.`};
+    }
+    return {sent: true, status: resp.status};
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message.split('\n')[0].slice(0, 120) : 'Request failed';
+    console.warn(`SUBMISSION_WEBHOOK_URL delivery failed: ${msg}`);
+    return {sent: false, reason: `Webhook delivery failed: ${msg}`};
+  }
+}
+
+async function notifyWebhook(record: SubmissionRecord): Promise<void> {
+  await sendWebhookRequest(record);
 }
 
 const cvStorage = multer.diskStorage({
@@ -768,12 +1648,130 @@ const uploadReceiptFile = multer({
   },
 });
 
+const admissionDocStorage = multer.diskStorage({
+  destination: (_req, _file, cb) => {
+    cb(null, UPLOADS_DIR);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    const safeExt = ALLOWED_RECEIPT_EXTENSIONS.has(ext) ? ext : '.pdf';
+    const authReq = req as AuthenticatedRequest;
+    const ownerTag = safeOwnerTag(authReq.auth?.sub || 'doc');
+    cb(null, `admdoc_${ownerTag}_${Date.now()}_${crypto.randomUUID()}${safeExt}`);
+  },
+});
+
+const uploadAdmissionDocFile = multer({
+  storage: admissionDocStorage,
+  limits: {
+    fileSize: 5 * 1024 * 1024,
+    files: 1,
+  },
+  fileFilter: (_req, file, cb) => {
+    const ext = path.extname(file.originalname).toLowerCase();
+    if (!ALLOWED_RECEIPT_EXTENSIONS.has(ext) || !ALLOWED_RECEIPT_MIMES.has(file.mimetype)) {
+      cb(new Error('Unsupported document format. Upload PDF, JPG, PNG, or WEBP (max 5 MB).'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
 function removeUploadIfSafe(filePath?: string): void {
   if (!filePath) return;
   const resolved = path.resolve(filePath);
-  if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
-    fs.unlinkSync(resolved);
+  if (resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    const filename = path.basename(resolved);
+    try {
+      if (fs.existsSync(resolved)) {
+        fs.unlinkSync(resolved);
+      }
+    } catch {
+      // ignore local cleanup errors
+    }
+    if (mongoConnected && mongoDb && filename) {
+      const db = mongoDb;
+      mongoWriteQueue = mongoWriteQueue
+        .then(async () => {
+          await db.collection<StoredUploadRecord>(MONGO_COLLECTIONS.uploads).deleteOne({id: filename});
+        })
+        .catch(() => {
+          // ignore upload deletion error
+        });
+    }
   }
+}
+
+async function persistUploadToMongo(file: Express.Multer.File): Promise<void> {
+  if (!mongoConnected || !mongoDb) return;
+  try {
+    const resolved = path.resolve(file.path);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) return;
+    const buffer = fs.readFileSync(resolved);
+    const record: StoredUploadRecord = {
+      id: file.filename,
+      originalName: cleanString(file.originalname, 180) || file.filename,
+      mimeType: cleanString(file.mimetype, 120) || 'application/octet-stream',
+      sizeBytes: buffer.length,
+      dataBase64: buffer.toString('base64'),
+      uploadedAt: new Date().toISOString(),
+    };
+    await mongoDb
+      .collection<StoredUploadRecord>(MONGO_COLLECTIONS.uploads)
+      .replaceOne({id: record.id}, record, {upsert: true});
+    if (IS_VERCEL) {
+      try {
+        fs.unlinkSync(resolved);
+      } catch {
+        // ignore temp file cleanup errors
+      }
+    }
+  } catch (err) {
+    console.error('MongoDB upload persist failed:', err instanceof Error ? err.message : err);
+  }
+}
+
+async function sendStoredUpload(
+  res: Response,
+  rawFilename: string,
+  options: {disposition: 'inline' | 'attachment'; notFoundMessage: string},
+): Promise<void> {
+  const resolvedPath = path.resolve(UPLOADS_DIR, rawFilename);
+  if (resolvedPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolvedPath)) {
+    if (options.disposition === 'inline') {
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.sendFile(resolvedPath);
+    } else {
+      res.download(resolvedPath, rawFilename);
+    }
+    return;
+  }
+
+  if (mongoConnected && mongoDb) {
+    try {
+      const doc = await mongoDb
+        .collection<StoredUploadRecord>(MONGO_COLLECTIONS.uploads)
+        .findOne({id: rawFilename});
+      if (doc && typeof doc.dataBase64 === 'string') {
+        const buffer = Buffer.from(doc.dataBase64, 'base64');
+        const safeDownloadName = (doc.originalName || rawFilename).replace(/["\r\n]/g, '_');
+        res.setHeader('Content-Type', doc.mimeType || 'application/octet-stream');
+        res.setHeader(
+          'Content-Disposition',
+          `${options.disposition}; filename="${safeDownloadName}"`,
+        );
+        if (options.disposition === 'inline') {
+          res.setHeader('Cache-Control', 'private, max-age=300');
+        }
+        res.status(200).send(buffer);
+        return;
+      }
+    } catch (err) {
+      console.error('MongoDB upload fetch failed:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  res.status(404).json({error: options.notFoundMessage});
 }
 
 function isSafeAttachmentUrl(rawUrl: string): boolean {
@@ -819,8 +1817,16 @@ function requirePortalAuth(allowedRole?: 'student' | 'admin') {
   };
 }
 
-async function verifyFirebaseIdToken(idToken: string): Promise<AnyPortalAuthPayload | null> {
-  if (!FIREBASE_WEB_API_KEY || idToken.length < 40) return null;
+interface VerifiedFirebaseUser {
+  localId: string;
+  email: string;
+  emailVerified: boolean;
+  displayName: string;
+  providerIds: string[];
+}
+
+async function verifyFirebaseIdTokenDetails(idToken: string): Promise<VerifiedFirebaseUser | null> {
+  if (!FIREBASE_WEB_API_KEY || idToken.length < 40 || idToken.length > 4096) return null;
   try {
     const resp = await fetch(
       `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
@@ -828,7 +1834,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<AnyPortalAuthPayl
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({idToken}),
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(6000),
       },
     );
     if (!resp.ok) return null;
@@ -838,22 +1844,40 @@ async function verifyFirebaseIdToken(idToken: string): Promise<AnyPortalAuthPayl
         email?: string;
         emailVerified?: boolean;
         displayName?: string;
+        providerUserInfo?: Array<{providerId?: string}>;
       }>;
     };
     const user = data.users?.[0];
     if (!user?.localId || !user.email) return null;
-    const lowerEmail = user.email.toLowerCase();
-    const isAdminUser = user.emailVerified === true && lowerEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+    const lowerEmail = user.email.trim().toLowerCase();
+    const providerIds = Array.isArray(user.providerUserInfo)
+      ? user.providerUserInfo
+          .map((p) => (typeof p?.providerId === 'string' ? p.providerId : ''))
+          .filter(Boolean)
+      : [];
     return {
-      sub: user.localId,
-      role: isAdminUser ? 'admin' : 'student',
+      localId: user.localId,
       email: lowerEmail,
-      name: user.displayName || lowerEmail.split('@')[0],
-      source: 'firebase',
+      emailVerified: user.emailVerified === true,
+      displayName: cleanString(user.displayName, 120) || lowerEmail.split('@')[0],
+      providerIds,
     };
   } catch {
     return null;
   }
+}
+
+async function verifyFirebaseIdToken(idToken: string): Promise<AnyPortalAuthPayload | null> {
+  const user = await verifyFirebaseIdTokenDetails(idToken);
+  if (!user) return null;
+  const isAdminUser = user.emailVerified && user.email === BOOTSTRAPPED_ADMIN_EMAIL;
+  return {
+    sub: user.localId,
+    role: isAdminUser ? 'admin' : 'student',
+    email: user.email,
+    name: user.displayName,
+    source: 'firebase',
+  };
 }
 
 function requireAnyPortalAuth() {
@@ -892,7 +1916,7 @@ function makeRefId(prefix: string): string {
     .toUpperCase()}`;
 }
 
-async function startServer() {
+async function buildExpressApp() {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({limit: '1mb'}));
@@ -909,34 +1933,93 @@ async function startServer() {
     res.json({status: 'ok'});
   });
 
+  // On serverless runtimes (Vercel), ensure MongoDB is connected & fresh before handling API calls,
+  // and flush queued MongoDB writes before returning JSON responses so Lambdas never freeze mid-write.
+  if (IS_VERCEL) {
+    app.use('/api', async (_req: Request, res: Response, next: NextFunction) => {
+      await refreshMongoCacheIfServerless();
+      const origJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        void flushMongoWrites().finally(() => {
+          origJson(body);
+        });
+        return res;
+      }) as typeof res.json;
+      next();
+    });
+  }
+
   // =========================================================================
   // STUDENT & ADMIN PORTAL ROUTES
   // =========================================================================
 
   app.get('/api/portal/status', (_req: Request, res: Response) => {
+    tryReconnectMongoIfNeeded();
     const store = readPortalStore();
     const envPasscodeActive = Boolean(process.env.PORTAL_ADMIN_PASSCODE?.trim());
+    const webhookUrl = getConfiguredWebhookUrl();
+    const webhookConfigured = Boolean(webhookUrl && isSafeWebhookUrl(webhookUrl));
+    const adminCount = getAllAdmins(store).length;
     res.json({
-      adminConfigured: envPasscodeActive || Boolean(store.admin),
+      adminConfigured: envPasscodeActive || adminCount > 0,
+      adminCount,
       envPasscodeActive,
       studentCount: store.students.length,
+      databaseProvider: mongoConnected ? 'mongodb' : 'local-file',
+      mongoConnected,
+      webhookConfigured,
     });
   });
+
+  // Authenticated admin test endpoint for SUBMISSION_WEBHOOK_URL
+  app.post(
+    '/api/portal/admin/webhook/test',
+    rateLimitGuard,
+    requirePortalAuth('admin'),
+    async (_req: AuthenticatedRequest, res: Response) => {
+      const testRecord: SubmissionRecord = {
+        id: 'TEST-WEBHOOK-CHECK',
+        type: 'contact',
+        receivedAt: new Date().toISOString(),
+        payload: {
+          fullName: 'UMBRA Webhook Test',
+          email: 'umbravipsecurity@gmail.com',
+          message: 'Test notification from UMBRA Portal server.',
+        },
+      };
+      const result = await sendWebhookRequest(testRecord);
+      if (!result.sent) {
+        res.status(400).json({
+          ok: false,
+          status: result.status ?? null,
+          error: result.reason || 'Webhook test failed.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        status: result.status ?? 200,
+        message: 'Test webhook notification delivered successfully.',
+      });
+    },
+  );
 
   // First-run admin setup when PORTAL_ADMIN_PASSCODE is unset and no admin exists yet
   app.post('/api/portal/admin/bootstrap', rateLimitGuard, (req: Request, res: Response) => {
     const envPasscode = process.env.PORTAL_ADMIN_PASSCODE?.trim();
     if (envPasscode) {
       res.status(403).json({
-        error: 'An administrator passcode is configured in server secrets. Please use Admin Sign-In.',
+        error:
+          'An administrator passcode is configured in server secrets. Use Admin Sign Up with your authorization code or Admin Sign-In.',
       });
       return;
     }
 
     const store = readPortalStore();
-    if (store.admin) {
+    if (getAllAdmins(store).length > 0) {
       res.status(409).json({
-        error: 'Administrator account has already been claimed. Please use Admin Sign-In.',
+        error:
+          'Primary administrator already exists. Use Admin Sign Up with an invite code or Admin Sign-In.',
       });
       return;
     }
@@ -968,6 +2051,7 @@ async function startServer() {
     };
 
     store.admin = adminRecord;
+    store.admins = [adminRecord];
     appendLoginLog(store, {
       role: 'admin',
       userId: adminRecord.id,
@@ -997,9 +2081,526 @@ async function startServer() {
     });
   });
 
+  // Administrator Sign-Up:
+  // - First admin (when no admins exist and PORTAL_ADMIN_PASSCODE is unset) can register directly.
+  // - Additional admins require either PORTAL_ADMIN_PASSCODE or a valid single-use invite code.
+  app.post('/api/portal/admin/register', rateLimitGuard, (req: Request, res: Response) => {
+    const honeypot = cleanString(req.body?.website_honeypot, 100);
+    if (honeypot) {
+      res.status(400).json({error: 'Registration rejected by spam filter.'});
+      return;
+    }
+
+    const fullName = cleanString(req.body?.fullName, 120);
+    const email = cleanString(req.body?.email, 160).toLowerCase();
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : password;
+    const authorizationCode = cleanString(req.body?.authorizationCode, 120);
+
+    if (fullName.length < 2) {
+      res.status(400).json({error: 'Please enter the administrator full name.'});
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({error: 'Please enter a valid administrator email address.'});
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({error: 'Password must be at least 8 characters long.'});
+      return;
+    }
+    if (password !== confirmPassword) {
+      res.status(400).json({error: 'Passwords do not match. Please re-enter them.'});
+      return;
+    }
+
+    const store = readPortalStore();
+    const existingAdmins = getAllAdmins(store);
+    if (existingAdmins.some((a) => a.email === email)) {
+      res.status(409).json({
+        error: 'An administrator account with this email address already exists. Please use Admin Login.',
+      });
+      return;
+    }
+
+    const envPasscode = process.env.PORTAL_ADMIN_PASSCODE?.trim();
+    const requiresAuthCode = Boolean(envPasscode) || existingAdmins.length > 0;
+    let matchedInvite: AdminInviteRecord | null = null;
+
+    if (requiresAuthCode) {
+      if (!authorizationCode) {
+        res.status(403).json({
+          error:
+            'An administrator authorization code or one-time invite code is required to register a new admin account.',
+        });
+        return;
+      }
+
+      const matchesEnvPasscode = Boolean(
+        envPasscode && safeEqualStrings(authorizationCode, envPasscode),
+      );
+
+      if (!matchesEnvPasscode) {
+        const nowMs = Date.now();
+        const invites = store.adminInvites ?? [];
+        matchedInvite =
+          invites.find(
+            (inv) =>
+              !inv.usedAt &&
+              Date.parse(inv.expiresAt) > nowMs &&
+              verifyPassword(authorizationCode.toUpperCase(), inv.codeHash),
+          ) ?? null;
+
+        if (!matchedInvite) {
+          appendLoginLog(store, {
+            role: 'admin',
+            userId: 'ADMIN-SIGNUP-DENIED',
+            identifier: email,
+            displayName: fullName,
+            event: 'Admin Sign-Up Denied (Invalid Authorization Code)',
+            success: false,
+            ipAddress: getClientIp(req),
+          });
+          savePortalStore(store);
+          res.status(403).json({
+            error:
+              'Invalid or expired authorization / invite code. Ask an existing administrator for a valid invite code.',
+          });
+          return;
+        }
+      }
+    }
+
+    const now = new Date().toISOString();
+    const nextSeq = String(existingAdmins.length + 1).padStart(3, '0');
+    const adminId =
+      existingAdmins.length === 0 ? 'ADMIN-001' : `ADMIN-${nextSeq}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+    const adminRecord: AdminCredentialRecord = {
+      id: adminId,
+      fullName,
+      email,
+      passwordHash: hashPassword(password),
+      createdAt: now,
+      lastLoginAt: now,
+    };
+
+    const updatedAdmins = [...existingAdmins, adminRecord];
+    store.admins = updatedAdmins;
+    store.admin = store.admin ?? adminRecord;
+
+    if (matchedInvite) {
+      matchedInvite.usedAt = now;
+      matchedInvite.usedByEmail = email;
+    }
+
+    appendLoginLog(store, {
+      role: 'admin',
+      userId: adminRecord.id,
+      identifier: adminRecord.email,
+      displayName: adminRecord.fullName,
+      event:
+        existingAdmins.length === 0
+          ? 'Primary Administrator Signed Up & Signed In'
+          : matchedInvite
+            ? `Admin Signed Up via Invite (${matchedInvite.label})`
+            : 'Admin Signed Up with Server Passcode',
+      success: true,
+      ipAddress: getClientIp(req),
+    });
+    savePortalStore(store);
+
+    const token = signSessionToken({
+      sub: adminRecord.id,
+      role: 'admin',
+      email: adminRecord.email,
+      name: adminRecord.fullName,
+    });
+
+    res.status(201).json({
+      token,
+      user: {
+        id: adminRecord.id,
+        role: 'admin',
+        fullName: adminRecord.fullName,
+        email: adminRecord.email,
+      },
+    });
+  });
+
+  // Existing signed-in admin generates a one-time invite code (valid 7 days) for a new admin
+  app.post(
+    '/api/portal/admin/invites',
+    rateLimitGuard,
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const label = cleanString(req.body?.label, 80) || 'New Administrator Invite';
+      const rawPartA = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const rawPartB = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const rawPartC = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const inviteCode = `UMB-ADM-${rawPartA}-${rawPartB}-${rawPartC}`;
+
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      const inviteRecord: AdminInviteRecord = {
+        id: `INV-${crypto.randomBytes(4).toString('hex').toUpperCase()}`,
+        label,
+        codeHash: hashPassword(inviteCode),
+        createdBy: req.auth?.email || req.auth?.name || 'Administrator',
+        createdAt: now.toISOString(),
+        expiresAt,
+        usedAt: null,
+        usedByEmail: null,
+      };
+
+      const store = readPortalStore();
+      const currentInvites = Array.isArray(store.adminInvites) ? store.adminInvites : [];
+      store.adminInvites = [inviteRecord, ...currentInvites].slice(0, 50);
+
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Generated Admin Invite Code (${label})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      res.status(201).json({
+        inviteCode,
+        invite: sanitizeInviteForClient(inviteRecord),
+      });
+    },
+  );
+
+  // Google Sign-In & Sign-Up (verified server-side; stores 100% of Academy records in MongoDB)
+  app.post('/api/portal/google-auth', rateLimitGuard, async (req: Request, res: Response) => {
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    const role = req.body?.role === 'admin' ? 'admin' : req.body?.role === 'student' ? 'student' : null;
+    const intent = req.body?.intent === 'signup' ? 'signup' : 'login';
+    const requestedTrack = cleanString(req.body?.programmeTrack, 120);
+    const authorizationCode = cleanString(req.body?.authorizationCode, 120);
+
+    if (!idToken || idToken.length < 40) {
+      res.status(400).json({error: 'Missing or invalid Google authentication token.'});
+      return;
+    }
+    if (!role) {
+      res.status(400).json({error: 'Invalid portal role requested.'});
+      return;
+    }
+
+    const verifiedUser = await verifyFirebaseIdTokenDetails(idToken);
+    if (!verifiedUser) {
+      res.status(401).json({
+        error: 'Unable to verify your Google sign-in token. Please try signing in again.',
+      });
+      return;
+    }
+    if (!verifiedUser.emailVerified) {
+      res.status(401).json({
+        error: 'Your Google email address must be verified before signing in to the portal.',
+      });
+      return;
+    }
+    if (!verifiedUser.providerIds.includes('google.com')) {
+      res.status(401).json({
+        error: 'Please complete authentication using a Google account.',
+      });
+      return;
+    }
+
+    const store = readPortalStore();
+    const now = new Date().toISOString();
+    const verifiedEmail = verifiedUser.email;
+    const verifiedName = verifiedUser.displayName;
+
+    if (role === 'admin') {
+      const existingAdmins = getAllAdmins(store);
+      const existingAdmin = existingAdmins.find((a) => a.email === verifiedEmail);
+
+      if (existingAdmin) {
+        existingAdmin.lastLoginAt = now;
+        if (store.admin && store.admin.id === existingAdmin.id) {
+          store.admin.lastLoginAt = now;
+        }
+        appendLoginLog(store, {
+          role: 'admin',
+          userId: existingAdmin.id,
+          identifier: existingAdmin.email,
+          displayName: existingAdmin.fullName,
+          event: 'Admin Signed In with Google',
+          success: true,
+          ipAddress: getClientIp(req),
+        });
+        savePortalStore(store);
+
+        const token = signSessionToken({
+          sub: existingAdmin.id,
+          role: 'admin',
+          email: existingAdmin.email,
+          name: existingAdmin.fullName,
+        });
+        res.json({
+          token,
+          user: {
+            id: existingAdmin.id,
+            role: 'admin',
+            fullName: existingAdmin.fullName,
+            email: existingAdmin.email,
+          },
+        });
+        return;
+      }
+
+      const isBootstrappedOwner = verifiedEmail === BOOTSTRAPPED_ADMIN_EMAIL;
+      let matchedInvite: AdminInviteRecord | null = null;
+      let authorizedByPasscode = false;
+
+      if (!isBootstrappedOwner) {
+        const envPasscode = process.env.PORTAL_ADMIN_PASSCODE?.trim();
+        const requiresAuthCode = Boolean(envPasscode) || existingAdmins.length > 0;
+
+        if (intent === 'signup' && !requiresAuthCode) {
+          // First admin setup when no admins exist and no passcode is configured
+        } else if (intent === 'signup' && authorizationCode) {
+          authorizedByPasscode = Boolean(
+            envPasscode && safeEqualStrings(authorizationCode, envPasscode),
+          );
+          if (!authorizedByPasscode) {
+            const nowMs = Date.now();
+            const invites = store.adminInvites ?? [];
+            matchedInvite =
+              invites.find(
+                (inv) =>
+                  !inv.usedAt &&
+                  Date.parse(inv.expiresAt) > nowMs &&
+                  verifyPassword(authorizationCode.toUpperCase(), inv.codeHash),
+              ) ?? null;
+          }
+          if (!authorizedByPasscode && !matchedInvite) {
+            appendLoginLog(store, {
+              role: 'admin',
+              userId: 'ADMIN-GOOGLE-DENIED',
+              identifier: verifiedEmail,
+              displayName: verifiedName,
+              event: 'Admin Google Sign-Up Denied (Invalid Authorization Code)',
+              success: false,
+              ipAddress: getClientIp(req),
+            });
+            savePortalStore(store);
+            res.status(403).json({
+              error:
+                'Invalid or expired authorization / invite code. Ask an existing administrator for a valid invite code.',
+            });
+            return;
+          }
+        } else {
+          appendLoginLog(store, {
+            role: 'admin',
+            userId: 'ADMIN-GOOGLE-DENIED',
+            identifier: verifiedEmail,
+            displayName: verifiedName,
+            event: 'Admin Google Sign-In Denied (Account Not Authorized)',
+            success: false,
+            ipAddress: getClientIp(req),
+          });
+          savePortalStore(store);
+          res.status(403).json({
+            error:
+              'This Google account is not registered as an administrator. Use Admin Sign Up with a valid authorization or invite code.',
+          });
+          return;
+        }
+      }
+
+      const nextSeq = String(existingAdmins.length + 1).padStart(3, '0');
+      const adminId =
+        existingAdmins.length === 0
+          ? 'ADMIN-001'
+          : `ADMIN-${nextSeq}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+
+      const adminRecord: AdminCredentialRecord = {
+        id: adminId,
+        fullName: verifiedName,
+        email: verifiedEmail,
+        passwordHash: hashPassword(crypto.randomBytes(32).toString('hex')),
+        createdAt: now,
+        lastLoginAt: now,
+      };
+
+      store.admins = [...existingAdmins, adminRecord];
+      store.admin = store.admin ?? adminRecord;
+      if (matchedInvite) {
+        matchedInvite.usedAt = now;
+        matchedInvite.usedByEmail = verifiedEmail;
+      }
+
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: adminRecord.id,
+        identifier: adminRecord.email,
+        displayName: adminRecord.fullName,
+        event: isBootstrappedOwner
+          ? 'Primary Administrator Signed In with Google'
+          : matchedInvite
+            ? `Admin Signed Up with Google via Invite (${matchedInvite.label})`
+            : authorizedByPasscode
+              ? 'Admin Signed Up with Google via Server Passcode'
+              : 'Primary Administrator Signed Up with Google',
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      const token = signSessionToken({
+        sub: adminRecord.id,
+        role: 'admin',
+        email: adminRecord.email,
+        name: adminRecord.fullName,
+      });
+
+      res.status(isBootstrappedOwner ? 200 : 201).json({
+        token,
+        user: {
+          id: adminRecord.id,
+          role: 'admin',
+          fullName: adminRecord.fullName,
+          email: adminRecord.email,
+        },
+      });
+      return;
+    }
+
+    // Student Google Sign-In / Sign-Up
+    const existingStudent = store.students.find((s) => s.email === verifiedEmail);
+    if (existingStudent) {
+      existingStudent.lastLoginAt = now;
+      appendLoginLog(store, {
+        role: 'student',
+        userId: existingStudent.id,
+        identifier: `${existingStudent.studentId} (${existingStudent.email})`,
+        displayName: existingStudent.fullName,
+        event: 'Student Signed In with Google',
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      const token = signSessionToken({
+        sub: existingStudent.id,
+        role: 'student',
+        email: existingStudent.email,
+        name: existingStudent.fullName,
+      });
+      res.json({
+        token,
+        user: {
+          id: existingStudent.id,
+          role: 'student',
+          studentId: existingStudent.studentId,
+          fullName: existingStudent.fullName,
+          email: existingStudent.email,
+        },
+        student: sanitizeStudentForClient(existingStudent),
+      });
+      return;
+    }
+
+    // New student via Google Sign-In / Sign-Up
+    const defaultTrack = 'Physical Security & Manned Guarding';
+    const programmeTrack =
+      requestedTrack && Object.prototype.hasOwnProperty.call(COURSE_TRACK_PRICING, requestedTrack)
+        ? requestedTrack
+        : defaultTrack;
+
+    let maxSeq = store.students.length;
+    for (const s of store.students) {
+      const m = /UMB-STU-\d{4}-(\d+)/.exec(s.studentId);
+      if (m) {
+        const n = Number.parseInt(m[1], 10);
+        if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+      }
+    }
+    const seq = String(maxSeq + 1).padStart(3, '0');
+    const courseFeeNaira = getCourseFeeNaira(programmeTrack);
+
+    const student: StudentRecord = {
+      id: `stu_${crypto.randomUUID()}`,
+      studentId: `UMB-STU-2026-${seq}`,
+      fullName: verifiedName,
+      email: verifiedEmail,
+      phone: 'Pending Verification',
+      programmeTrack,
+      cohort: '2026 Cohort A',
+      durationWeeks: getCourseDurationWeeks(programmeTrack),
+      status: 'Active',
+      clearanceStatus: 'Pending Review',
+      attendancePercent: 0,
+      certificateApproved: false,
+      certificateNumber: null,
+      certificateApprovedAt: null,
+      certificateApprovedBy: null,
+      passportUrl: null,
+      passportFilename: null,
+      passportStoredFilename: null,
+      passportUploadedAt: null,
+      courseFeeNaira,
+      paymentStatus: 'Pending Payment',
+      paymentMethod: null,
+      paymentReference: null,
+      paymentReceiptUrl: null,
+      paymentReceiptName: null,
+      paymentReceiptStoredFilename: null,
+      paymentSubmittedAt: null,
+      paymentVerifiedAt: null,
+      paymentVerifiedBy: null,
+      passwordHash: hashPassword(crypto.randomBytes(32).toString('hex')),
+      createdAt: now,
+      lastLoginAt: now,
+      modules: createStarterModules(programmeTrack),
+      schedule: createStarterSchedule(programmeTrack, store),
+    };
+
+    store.students.push(student);
+    appendLoginLog(store, {
+      role: 'student',
+      userId: student.id,
+      identifier: `${student.studentId} (${student.email})`,
+      displayName: student.fullName,
+      event: 'Student Signed Up with Google (Awaiting Passport & Tuition Payment)',
+      success: true,
+      ipAddress: getClientIp(req),
+    });
+    savePortalStore(store);
+
+    const token = signSessionToken({
+      sub: student.id,
+      role: 'student',
+      email: student.email,
+      name: student.fullName,
+    });
+
+    res.status(201).json({
+      token,
+      user: {
+        id: student.id,
+        role: 'student',
+        studentId: student.studentId,
+        fullName: student.fullName,
+        email: student.email,
+      },
+      student: sanitizeStudentForClient(student),
+    });
+  });
+
   // Student self-registration (supports multipart/form-data with passport photo or JSON)
   app.post('/api/portal/student/register', rateLimitGuard, (req: Request, res: Response) => {
-    const handleRegister = (uploadErr?: unknown) => {
+    const handleRegister = async (uploadErr?: unknown) => {
       if (uploadErr) {
         removeUploadIfSafe(req.file?.path);
         res.status(400).json({
@@ -1070,13 +2671,22 @@ async function startServer() {
           res.status(400).json({error: 'Invalid passport storage path.'});
           return;
         }
+        await persistUploadToMongo(req.file);
         passportStoredFilename = req.file.filename;
         passportFilename = cleanString(req.file.originalname, 140) || req.file.filename;
         passportUrl = `/api/portal/students/passport/${encodeURIComponent(req.file.filename)}`;
         passportUploadedAt = now;
       }
 
-      const seq = String(store.students.length + 1).padStart(3, '0');
+      let maxSeq = store.students.length;
+      for (const s of store.students) {
+        const m = /UMB-STU-\d{4}-(\d+)/.exec(s.studentId);
+        if (m) {
+          const n = Number.parseInt(m[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+      const seq = String(maxSeq + 1).padStart(3, '0');
       const courseFeeNaira = getCourseFeeNaira(programmeTrack);
       const student: StudentRecord = {
         id: `stu_${crypto.randomUUID()}`,
@@ -1089,7 +2699,7 @@ async function startServer() {
         durationWeeks: getCourseDurationWeeks(programmeTrack),
         status: 'Active',
         clearanceStatus: 'Pending Review',
-        attendancePercent: 100,
+        attendancePercent: 0,
         certificateApproved: false,
         certificateNumber: null,
         certificateApprovedAt: null,
@@ -1112,7 +2722,7 @@ async function startServer() {
         createdAt: now,
         lastLoginAt: now,
         modules: createStarterModules(programmeTrack),
-        schedule: createStarterSchedule(programmeTrack),
+        schedule: createStarterSchedule(programmeTrack, store),
       };
 
       store.students.push(student);
@@ -1151,9 +2761,11 @@ async function startServer() {
 
     const contentType = req.headers['content-type'] || '';
     if (contentType.includes('multipart/form-data')) {
-      uploadPassportFile.single('passport')(req, res, (err: unknown) => handleRegister(err));
+      uploadPassportFile.single('passport')(req, res, (err: unknown) => {
+        void handleRegister(err);
+      });
     } else {
-      handleRegister();
+      void handleRegister();
     }
   });
 
@@ -1164,69 +2776,73 @@ async function startServer() {
     requireAnyPortalAuth(),
     (req: AnyAuthenticatedRequest, res: Response) => {
       uploadPassportFile.single('passport')(req, res, (uploadErr: unknown) => {
-        if (uploadErr) {
-          removeUploadIfSafe(req.file?.path);
-          res.status(400).json({
-            error:
-              uploadErr instanceof Error ? uploadErr.message : 'Unable to upload passport photo.',
-          });
-          return;
-        }
-        if (!req.file) {
-          res.status(400).json({error: 'Please select a JPEG, PNG, or WEBP passport photograph.'});
-          return;
-        }
-        const uploadedResolved = path.resolve(req.file.path);
-        if (!uploadedResolved.startsWith(UPLOADS_DIR + path.sep)) {
-          removeUploadIfSafe(req.file.path);
-          res.status(400).json({error: 'Invalid passport storage path.'});
-          return;
-        }
-
-        const now = new Date().toISOString();
-        const passportFilename = cleanString(req.file.originalname, 140) || req.file.filename;
-        const passportUrl = `/api/portal/students/passport/${encodeURIComponent(req.file.filename)}`;
-
-        if (req.anyAuth?.source === 'express' && req.anyAuth.role === 'student') {
-          const store = readPortalStore();
-          const student = store.students.find((s) => s.id === req.anyAuth?.sub);
-          if (!student) {
-            removeUploadIfSafe(req.file.path);
-            res.status(404).json({error: 'Student record not found.'});
+        void (async () => {
+          if (uploadErr) {
+            removeUploadIfSafe(req.file?.path);
+            res.status(400).json({
+              error:
+                uploadErr instanceof Error ? uploadErr.message : 'Unable to upload passport photo.',
+            });
             return;
           }
-          if (student.passportStoredFilename) {
-            removeUploadIfSafe(path.resolve(UPLOADS_DIR, student.passportStoredFilename));
+          if (!req.file) {
+            res.status(400).json({error: 'Please select a JPEG, PNG, or WEBP passport photograph.'});
+            return;
           }
-          student.passportStoredFilename = req.file.filename;
-          student.passportFilename = passportFilename;
-          student.passportUrl = passportUrl;
-          student.passportUploadedAt = now;
-          appendLoginLog(store, {
-            role: 'student',
-            userId: student.id,
-            identifier: `${student.studentId} (${student.email})`,
-            displayName: student.fullName,
-            event: 'Uploaded Passport Photograph',
-            success: true,
-            ipAddress: getClientIp(req),
-          });
-          savePortalStore(store);
+          const uploadedResolved = path.resolve(req.file.path);
+          if (!uploadedResolved.startsWith(UPLOADS_DIR + path.sep)) {
+            removeUploadIfSafe(req.file.path);
+            res.status(400).json({error: 'Invalid passport storage path.'});
+            return;
+          }
+
+          await persistUploadToMongo(req.file);
+
+          const now = new Date().toISOString();
+          const passportFilename = cleanString(req.file.originalname, 140) || req.file.filename;
+          const passportUrl = `/api/portal/students/passport/${encodeURIComponent(req.file.filename)}`;
+
+          if (req.anyAuth?.source === 'express' && req.anyAuth.role === 'student') {
+            const store = readPortalStore();
+            const student = store.students.find((s) => s.id === req.anyAuth?.sub);
+            if (!student) {
+              removeUploadIfSafe(req.file.path);
+              res.status(404).json({error: 'Student record not found.'});
+              return;
+            }
+            if (student.passportStoredFilename) {
+              removeUploadIfSafe(path.resolve(UPLOADS_DIR, student.passportStoredFilename));
+            }
+            student.passportStoredFilename = req.file.filename;
+            student.passportFilename = passportFilename;
+            student.passportUrl = passportUrl;
+            student.passportUploadedAt = now;
+            appendLoginLog(store, {
+              role: 'student',
+              userId: student.id,
+              identifier: `${student.studentId} (${student.email})`,
+              displayName: student.fullName,
+              event: 'Uploaded Passport Photograph',
+              success: true,
+              ipAddress: getClientIp(req),
+            });
+            savePortalStore(store);
+            res.status(200).json({
+              passportUrl,
+              passportFilename,
+              passportUploadedAt: now,
+              student: sanitizeStudentForClient(student),
+            });
+            return;
+          }
+
+          // Firebase-authenticated user persists returned metadata into Firestore
           res.status(200).json({
             passportUrl,
             passportFilename,
             passportUploadedAt: now,
-            student: sanitizeStudentForClient(student),
           });
-          return;
-        }
-
-        // Firebase-authenticated user persists returned metadata into Firestore
-        res.status(200).json({
-          passportUrl,
-          passportFilename,
-          passportUploadedAt: now,
-        });
+        })();
       });
     },
   );
@@ -1235,15 +2851,10 @@ async function startServer() {
   app.get(
     '/api/portal/students/passport/:filename',
     requireAnyPortalAuth(),
-    (req: AnyAuthenticatedRequest, res: Response) => {
+    async (req: AnyAuthenticatedRequest, res: Response) => {
       const rawFilename = cleanString(req.params.filename, 180);
       if (!/^passport_[a-zA-Z0-9._-]+\.(jpg|jpeg|png|webp)$/i.test(rawFilename)) {
         res.status(400).json({error: 'Invalid passport filename.'});
-        return;
-      }
-      const resolvedPath = path.resolve(UPLOADS_DIR, rawFilename);
-      if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-        res.status(404).json({error: 'Passport photograph not found.'});
         return;
       }
 
@@ -1266,8 +2877,10 @@ async function startServer() {
         return;
       }
 
-      res.setHeader('Cache-Control', 'private, max-age=300');
-      res.sendFile(resolvedPath);
+      await sendStoredUpload(res, rawFilename, {
+        disposition: 'inline',
+        notFoundMessage: 'Passport photograph not found.',
+      });
     },
   );
 
@@ -1277,7 +2890,7 @@ async function startServer() {
     rateLimitGuard,
     requireAnyPortalAuth(),
     (req: AnyAuthenticatedRequest, res: Response) => {
-      const handlePayment = (uploadErr?: unknown) => {
+      const handlePayment = async (uploadErr?: unknown) => {
         if (uploadErr) {
           removeUploadIfSafe(req.file?.path);
           res.status(400).json({
@@ -1316,6 +2929,7 @@ async function startServer() {
             res.status(400).json({error: 'Invalid receipt storage path.'});
             return;
           }
+          await persistUploadToMongo(req.file);
           paymentReceiptStoredFilename = req.file.filename;
           paymentReceiptName = cleanString(req.file.originalname, 180) || req.file.filename;
           paymentReceiptUrl = `/api/portal/students/receipt/${encodeURIComponent(req.file.filename)}`;
@@ -1383,9 +2997,11 @@ async function startServer() {
 
       const contentType = req.headers['content-type'] || '';
       if (contentType.includes('multipart/form-data')) {
-        uploadReceiptFile.single('receipt')(req, res, (err: unknown) => handlePayment(err));
+        uploadReceiptFile.single('receipt')(req, res, (err: unknown) => {
+          void handlePayment(err);
+        });
       } else {
-        handlePayment();
+        void handlePayment();
       }
     },
   );
@@ -1394,15 +3010,10 @@ async function startServer() {
   app.get(
     '/api/portal/students/receipt/:filename',
     requireAnyPortalAuth(),
-    (req: AnyAuthenticatedRequest, res: Response) => {
+    async (req: AnyAuthenticatedRequest, res: Response) => {
       const rawFilename = cleanString(req.params.filename, 180);
       if (!/^receipt_[a-zA-Z0-9._-]+\.(pdf|jpg|jpeg|png|webp)$/i.test(rawFilename)) {
         res.status(400).json({error: 'Invalid receipt filename.'});
-        return;
-      }
-      const resolvedPath = path.resolve(UPLOADS_DIR, rawFilename);
-      if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-        res.status(404).json({error: 'Payment receipt not found.'});
         return;
       }
 
@@ -1425,7 +3036,10 @@ async function startServer() {
         return;
       }
 
-      res.download(resolvedPath, rawFilename);
+      await sendStoredUpload(res, rawFilename, {
+        disposition: 'attachment',
+        notFoundMessage: 'Payment receipt not found.',
+      });
     },
   );
 
@@ -1450,28 +3064,21 @@ async function startServer() {
     if (role === 'admin') {
       const envPasscode = process.env.PORTAL_ADMIN_PASSCODE?.trim();
       const lowerEmail = identifier.toLowerCase();
+      const registeredAdmins = getAllAdmins(store);
+      const matchedAdmin = registeredAdmins.find((a) => a.email === lowerEmail) ?? null;
 
-      if (envPasscode) {
-        if (!isValidEmail(lowerEmail) || !safeEqualStrings(password, envPasscode)) {
-          appendLoginLog(store, {
-            role: 'admin',
-            userId: 'ADMIN-ENV',
-            identifier: lowerEmail || identifier,
-            displayName: 'Administrator',
-            event: 'Admin Login Failed',
-            success: false,
-            ipAddress,
-          });
-          savePortalStore(store);
-          res.status(401).json({error: 'Invalid administrator email or passcode.'});
-          return;
+      // Support registered admin email + password even when PORTAL_ADMIN_PASSCODE is also set
+      if (matchedAdmin && verifyPassword(password, matchedAdmin.passwordHash)) {
+        matchedAdmin.lastLoginAt = new Date().toISOString();
+        store.admins = registeredAdmins;
+        if (store.admin?.id === matchedAdmin.id) {
+          store.admin = matchedAdmin;
         }
-
         appendLoginLog(store, {
           role: 'admin',
-          userId: 'ADMIN-ENV',
-          identifier: lowerEmail,
-          displayName: store.admin?.fullName || 'Portal Administrator',
+          userId: matchedAdmin.id,
+          identifier: matchedAdmin.email,
+          displayName: matchedAdmin.fullName,
           event: 'Admin Login Success',
           success: true,
           ipAddress,
@@ -1479,73 +3086,73 @@ async function startServer() {
         savePortalStore(store);
 
         const token = signSessionToken({
-          sub: 'ADMIN-ENV',
+          sub: matchedAdmin.id,
+          role: 'admin',
+          email: matchedAdmin.email,
+          name: matchedAdmin.fullName,
+        });
+
+        res.json({
+          token,
+          user: {
+            id: matchedAdmin.id,
+            role: 'admin',
+            fullName: matchedAdmin.fullName,
+            email: matchedAdmin.email,
+          },
+        });
+        return;
+      }
+
+      if (envPasscode && isValidEmail(lowerEmail) && safeEqualStrings(password, envPasscode)) {
+        const displayName = matchedAdmin?.fullName || store.admin?.fullName || 'Portal Administrator';
+        appendLoginLog(store, {
+          role: 'admin',
+          userId: matchedAdmin?.id || 'ADMIN-ENV',
+          identifier: lowerEmail,
+          displayName,
+          event: 'Admin Login Success',
+          success: true,
+          ipAddress,
+        });
+        savePortalStore(store);
+
+        const token = signSessionToken({
+          sub: matchedAdmin?.id || 'ADMIN-ENV',
           role: 'admin',
           email: lowerEmail,
-          name: store.admin?.fullName || 'Portal Administrator',
+          name: displayName,
         });
         res.json({
           token,
           user: {
-            id: 'ADMIN-ENV',
+            id: matchedAdmin?.id || 'ADMIN-ENV',
             role: 'admin',
-            fullName: store.admin?.fullName || 'Portal Administrator',
+            fullName: displayName,
             email: lowerEmail,
           },
         });
         return;
       }
 
-      if (!store.admin) {
-        res.status(400).json({error: 'Administrator account is not yet configured. Use First-Run Setup.'});
-        return;
-      }
-
-      const emailMatches = store.admin.email === lowerEmail;
-      const passwordMatches = verifyPassword(password, store.admin.passwordHash);
-      if (!emailMatches || !passwordMatches) {
-        appendLoginLog(store, {
-          role: 'admin',
-          userId: store.admin.id,
-          identifier: lowerEmail,
-          displayName: store.admin.fullName,
-          event: 'Admin Login Failed',
-          success: false,
-          ipAddress,
+      if (!envPasscode && registeredAdmins.length === 0) {
+        res.status(400).json({
+          error: 'No administrator account exists yet. Please switch to the Admin Sign Up tab.',
         });
-        savePortalStore(store);
-        res.status(401).json({error: 'Invalid administrator email or password.'});
         return;
       }
 
-      store.admin.lastLoginAt = new Date().toISOString();
       appendLoginLog(store, {
         role: 'admin',
-        userId: store.admin.id,
-        identifier: store.admin.email,
-        displayName: store.admin.fullName,
-        event: 'Admin Login Success',
-        success: true,
+        userId: matchedAdmin?.id || 'ADMIN-UNKNOWN',
+        identifier: lowerEmail || identifier,
+        displayName: matchedAdmin?.fullName || 'Administrator',
+        event: 'Admin Login Failed',
+        success: false,
         ipAddress,
       });
       savePortalStore(store);
-
-      const token = signSessionToken({
-        sub: store.admin.id,
-        role: 'admin',
-        email: store.admin.email,
-        name: store.admin.fullName,
-      });
-
-      res.json({
-        token,
-        user: {
-          id: store.admin.id,
-          role: 'admin',
-          fullName: store.admin.fullName,
-          email: store.admin.email,
-        },
-      });
+      res.status(401).json({error: 'Invalid administrator email or password.'});
       return;
     }
 
@@ -1601,6 +3208,165 @@ async function startServer() {
       student: sanitizeStudentForClient(student),
     });
   });
+
+  // Student Forgot Password — Step 1: Request a one-time reset code (non-enumerating)
+  app.post('/api/portal/student/forgot-password', rateLimitGuard, async (req: Request, res: Response) => {
+    const identifier = cleanString(req.body?.identifier, 160).toLowerCase();
+    if (!identifier || identifier.length < 3) {
+      res.status(400).json({error: 'Please enter your Student ID or registered email address.'});
+      return;
+    }
+
+    const store = readPortalStore();
+    const student = store.students.find(
+      (s) => s.email === identifier || s.studentId.toLowerCase() === identifier,
+    );
+
+    if (student) {
+      const now = new Date().toISOString();
+      student.resetRequestedAt = now;
+      appendLoginLog(store, {
+        role: 'student',
+        userId: student.id,
+        identifier: `${student.studentId} (${student.email})`,
+        displayName: student.fullName,
+        event: 'Student Password Reset Requested',
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      // Alert Academy operations via webhook if configured (non-blocking)
+      void notifyWebhook({
+        id: makeRefId('RST'),
+        type: 'contact',
+        receivedAt: now,
+        payload: {
+          fullName: student.fullName,
+          email: student.email,
+          message: `Password reset requested for Student ID ${student.studentId}. Issue a one-time reset code from the Admin Dashboard.`,
+        },
+      });
+    }
+
+    res.json({
+      ok: true,
+      message:
+        'If an account matches that Student ID or email, a password reset request has been sent to the Academy Administrator. Once you receive your one-time reset code, enter it below to set a new password.',
+    });
+  });
+
+  // Student Forgot Password — Step 2: Verify one-time reset code and set new password
+  app.post('/api/portal/student/reset-password', rateLimitGuard, (req: Request, res: Response) => {
+    const identifier = cleanString(req.body?.identifier, 160).toLowerCase();
+    const resetCode = cleanString(req.body?.resetCode, 64).toUpperCase();
+    const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+    const confirmPassword =
+      typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : newPassword;
+    const ipAddress = getClientIp(req);
+
+    if (!identifier || !resetCode) {
+      res.status(400).json({error: 'Please enter your Student ID/email and one-time reset code.'});
+      return;
+    }
+    if (newPassword.length < 8) {
+      res.status(400).json({error: 'New password must be at least 8 characters long.'});
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      res.status(400).json({error: 'Passwords do not match. Please re-enter them.'});
+      return;
+    }
+
+    const store = readPortalStore();
+    const student = store.students.find(
+      (s) => s.email === identifier || s.studentId.toLowerCase() === identifier,
+    );
+
+    const isExpired =
+      !student?.resetCodeExpiresAt || Date.parse(student.resetCodeExpiresAt) <= Date.now();
+    const codeValid =
+      Boolean(student?.resetCodeHash) &&
+      !isExpired &&
+      verifyPassword(resetCode, student!.resetCodeHash!);
+
+    if (!student || !codeValid) {
+      appendLoginLog(store, {
+        role: 'student',
+        userId: student?.id || 'UNKNOWN',
+        identifier,
+        displayName: student?.fullName || 'Unknown Student',
+        event: 'Student Password Reset Failed (Invalid or Expired Code)',
+        success: false,
+        ipAddress,
+      });
+      savePortalStore(store);
+      res.status(400).json({
+        error:
+          'Invalid or expired reset code. Request a new code from the Academy Administrator and try again.',
+      });
+      return;
+    }
+
+    student.passwordHash = hashPassword(newPassword);
+    student.resetCodeHash = null;
+    student.resetCodeExpiresAt = null;
+    student.resetRequestedAt = null;
+    appendLoginLog(store, {
+      role: 'student',
+      userId: student.id,
+      identifier: `${student.studentId} (${student.email})`,
+      displayName: student.fullName,
+      event: 'Student Password Reset Completed',
+      success: true,
+      ipAddress,
+    });
+    savePortalStore(store);
+
+    res.json({
+      ok: true,
+      message: 'Your password has been updated. You can now sign in with your new password.',
+    });
+  });
+
+  // Admin generates a single-use 30-minute student password reset code (stored hashed in MongoDB)
+  app.post(
+    '/api/portal/admin/students/:id/reset-code',
+    rateLimitGuard,
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const student = store.students.find((s) => s.id === req.params.id);
+      if (!student) {
+        res.status(404).json({error: 'Student record not found.'});
+        return;
+      }
+
+      const partA = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const partB = crypto.randomBytes(2).toString('hex').toUpperCase();
+      const resetCode = `UMB-RST-${partA}-${partB}`;
+      const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+      student.resetCodeHash = hashPassword(resetCode);
+      student.resetCodeExpiresAt = expiresAt;
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Generated Password Reset Code for ${student.studentId}`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      res.status(201).json({
+        resetCode,
+        expiresAt,
+        studentId: student.studentId,
+      });
+    },
+  );
 
   // Student Dashboard Data (self-only)
   app.get(
@@ -1668,7 +3434,281 @@ async function startServer() {
     },
   );
 
-  // Admin Portal Overview (Students, Login Logs, Protected Submissions, Assignments & Exams)
+  // Student submits/updates admission application (UC2)
+  app.post(
+    '/api/portal/student/admission/apply',
+    rateLimitGuard,
+    requirePortalAuth('student'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const highestQualification = cleanString(req.body?.highestQualification, 120);
+      const emergencyContact = cleanString(req.body?.emergencyContact, 120);
+      const admissionStatement = cleanMultiline(req.body?.admissionStatement, 1000);
+
+      if (!highestQualification || !emergencyContact) {
+        res.status(400).json({
+          error: 'Please enter your highest qualification and an emergency contact.',
+        });
+        return;
+      }
+
+      const store = readPortalStore();
+      const student = store.students.find((s) => s.id === req.auth?.sub);
+      if (!student) {
+        res.status(404).json({error: 'Student record not found.'});
+        return;
+      }
+
+      student.highestQualification = highestQualification;
+      student.emergencyContact = emergencyContact;
+      student.admissionStatement = admissionStatement;
+      if (!student.admissionSubmittedAt) {
+        student.admissionSubmittedAt = new Date().toISOString();
+      }
+      if (student.admissionStatus !== 'Approved') {
+        student.admissionStatus = 'Submitted';
+      }
+
+      appendLoginLog(store, {
+        role: 'student',
+        userId: student.id,
+        identifier: `${student.studentId} (${student.email})`,
+        displayName: student.fullName,
+        event: 'Submitted Admission Application Details',
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      res.json({student: sanitizeStudentForClient(student)});
+    },
+  );
+
+  // Student uploads an admission document (UC3)
+  app.post(
+    '/api/portal/student/admission/documents',
+    rateLimitGuard,
+    requirePortalAuth('student'),
+    (req: AuthenticatedRequest, res: Response) => {
+      uploadAdmissionDocFile.single('document')(req, res, (uploadErr: unknown) => {
+        void (async () => {
+          if (uploadErr) {
+            removeUploadIfSafe(req.file?.path);
+            res.status(400).json({
+              error:
+                uploadErr instanceof Error
+                  ? uploadErr.message
+                  : 'Unable to upload admission document.',
+            });
+            return;
+          }
+          if (!req.file) {
+            res.status(400).json({
+              error: 'Please choose a PDF, JPG, PNG, or WEBP document (max 5 MB).',
+            });
+            return;
+          }
+
+          const docType = cleanString(req.body?.docType, 80);
+          if (!VALID_ADMISSION_DOC_TYPES.has(docType)) {
+            removeUploadIfSafe(req.file.path);
+            res.status(400).json({error: 'Please select a valid admission document type.'});
+            return;
+          }
+
+          const uploadedResolved = path.resolve(req.file.path);
+          if (!uploadedResolved.startsWith(UPLOADS_DIR + path.sep)) {
+            removeUploadIfSafe(req.file.path);
+            res.status(400).json({error: 'Invalid document storage path.'});
+            return;
+          }
+
+          const store = readPortalStore();
+          const student = store.students.find((s) => s.id === req.auth?.sub);
+          if (!student) {
+            removeUploadIfSafe(req.file.path);
+            res.status(404).json({error: 'Student record not found.'});
+            return;
+          }
+
+          await persistUploadToMongo(req.file);
+
+          const docs = Array.isArray(student.admissionDocuments) ? student.admissionDocuments : [];
+          const docRecord: StudentAdmissionDocument = {
+            id: `doc-${crypto.randomUUID()}`,
+            docType,
+            filename: cleanString(req.file.originalname, 180) || req.file.filename,
+            storedFilename: req.file.filename,
+            url: `/api/portal/students/admission-doc/${encodeURIComponent(req.file.filename)}`,
+            uploadedAt: new Date().toISOString(),
+          };
+          docs.unshift(docRecord);
+          student.admissionDocuments = docs.slice(0, 20);
+
+          appendLoginLog(store, {
+            role: 'student',
+            userId: student.id,
+            identifier: `${student.studentId} (${student.email})`,
+            displayName: student.fullName,
+            event: `Uploaded Admission Document (${docType})`,
+            success: true,
+            ipAddress: getClientIp(req),
+          });
+          savePortalStore(store);
+
+          res.status(201).json({
+            document: {
+              id: docRecord.id,
+              docType: docRecord.docType,
+              filename: docRecord.filename,
+              url: docRecord.url,
+              uploadedAt: docRecord.uploadedAt,
+            },
+            student: sanitizeStudentForClient(student),
+          });
+        })();
+      });
+    },
+  );
+
+  // Authenticated download of a student's admission document (owning student or admin)
+  app.get(
+    '/api/portal/students/admission-doc/:filename',
+    requireAnyPortalAuth(),
+    async (req: AnyAuthenticatedRequest, res: Response) => {
+      const rawFilename = cleanString(req.params.filename, 180);
+      if (!/^admdoc_[a-zA-Z0-9._-]+\.(pdf|jpg|jpeg|png|webp)$/i.test(rawFilename)) {
+        res.status(400).json({error: 'Invalid document filename.'});
+        return;
+      }
+
+      const authInfo = req.anyAuth!;
+      let authorized = authInfo.role === 'admin';
+      if (!authorized && authInfo.source === 'express') {
+        const store = readPortalStore();
+        authorized = store.students.some(
+          (s) =>
+            s.id === authInfo.sub &&
+            Array.isArray(s.admissionDocuments) &&
+            s.admissionDocuments.some((d) => d.storedFilename === rawFilename),
+        );
+      }
+
+      if (!authorized) {
+        res.status(403).json({error: 'You are not authorised to access this document.'});
+        return;
+      }
+
+      await sendStoredUpload(res, rawFilename, {
+        disposition: 'attachment',
+        notFoundMessage: 'Admission document not found.',
+      });
+    },
+  );
+
+  // Student registers for an additional Academy course (UC7)
+  app.post(
+    '/api/portal/student/courses/enroll',
+    rateLimitGuard,
+    requirePortalAuth('student'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const courseTitle = cleanString(req.body?.title, 160);
+      if (!courseTitle || !(courseTitle in COURSE_TRACK_PRICING)) {
+        res.status(400).json({error: 'Please select a valid Umbra Training Academy course.'});
+        return;
+      }
+
+      const store = readPortalStore();
+      const student = store.students.find((s) => s.id === req.auth?.sub);
+      if (!student) {
+        res.status(404).json({error: 'Student record not found.'});
+        return;
+      }
+
+      const existing = Array.isArray(student.enrolledCourses) && student.enrolledCourses.length > 0
+        ? student.enrolledCourses
+        : [
+            {
+              code: COURSE_TRACK_CODES[student.programmeTrack] ?? 'UMB-100',
+              title: student.programmeTrack,
+              feeNaira:
+                typeof student.courseFeeNaira === 'number' && student.courseFeeNaira > 0
+                  ? student.courseFeeNaira
+                  : getCourseFeeNaira(student.programmeTrack),
+              durationWeeks: student.durationWeeks || getCourseDurationWeeks(student.programmeTrack),
+              enrolledAt: student.createdAt,
+              status: student.paymentStatus === 'Paid' ? ('In Progress' as const) : ('Enrolled' as const),
+            },
+          ];
+
+      if (existing.some((c) => c.title.toLowerCase() === courseTitle.toLowerCase())) {
+        res.status(409).json({error: 'You are already registered for this course.'});
+        return;
+      }
+
+      const newEnrollment: StudentEnrolledCourse = {
+        code: COURSE_TRACK_CODES[courseTitle] ?? 'UMB-100',
+        title: courseTitle,
+        feeNaira: getCourseFeeNaira(courseTitle),
+        durationWeeks: getCourseDurationWeeks(courseTitle),
+        enrolledAt: new Date().toISOString(),
+        status: 'Enrolled',
+      };
+      student.enrolledCourses = [...existing, newEnrollment];
+
+      appendLoginLog(store, {
+        role: 'student',
+        userId: student.id,
+        identifier: `${student.studentId} (${student.email})`,
+        displayName: student.fullName,
+        event: `Registered for Course (${newEnrollment.code} · ${newEnrollment.title})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+
+      res.status(201).json({
+        course: newEnrollment,
+        student: sanitizeStudentForClient(student),
+      });
+    },
+  );
+
+  // Public Certificate Verification Lookup (UC32 — returns minimal non-PII confirmation)
+  app.get(
+    '/api/portal/certificates/verify/:certificateNumber',
+    rateLimitGuard,
+    (req: Request, res: Response) => {
+      const certNum = cleanString(req.params.certificateNumber, 80).toUpperCase();
+      if (!certNum || certNum.length < 5) {
+        res.status(400).json({valid: false, error: 'Please enter a valid certificate number.'});
+        return;
+      }
+      const store = readPortalStore();
+      const matched = store.students.find(
+        (s) =>
+          s.certificateApproved === true &&
+          typeof s.certificateNumber === 'string' &&
+          s.certificateNumber.toUpperCase() === certNum,
+      );
+      if (!matched) {
+        res.status(404).json({
+          valid: false,
+          error: 'No approved Academy certificate matches that certificate number.',
+        });
+        return;
+      }
+      res.json({
+        valid: true,
+        certificateNumber: matched.certificateNumber,
+        fullName: matched.fullName,
+        programmeTrack: matched.programmeTrack,
+        cohort: matched.cohort,
+        issuedAt: matched.certificateApprovedAt ?? matched.createdAt,
+      });
+    },
+  );
+
+  // Admin Portal Overview (Students, Login Logs, Protected Submissions, Assignments, Exams & Admins)
   app.get(
     '/api/portal/admin/overview',
     requirePortalAuth('admin'),
@@ -1682,6 +3722,11 @@ async function startServer() {
         customAssignments: store.customAssignments,
         assignmentSubmissions: store.assignmentSubmissions,
         examSubmissions: store.examSubmissions,
+        admins: getAllAdmins(store).map(sanitizeAdminForClient),
+        adminInvites: (store.adminInvites ?? []).map(sanitizeInviteForClient),
+        customCourses: store.customCourses ?? [],
+        academySchedules: store.academySchedules ?? [],
+        academyInstructors: store.academyInstructors ?? [],
       });
     },
   );
@@ -1725,7 +3770,15 @@ async function startServer() {
         return;
       }
 
-      const seq = String(store.students.length + 1).padStart(3, '0');
+      let maxSeq = store.students.length;
+      for (const s of store.students) {
+        const m = /UMB-STU-\d{4}-(\d+)/.exec(s.studentId);
+        if (m) {
+          const n = Number.parseInt(m[1], 10);
+          if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+        }
+      }
+      const seq = String(maxSeq + 1).padStart(3, '0');
       const now = new Date().toISOString();
       const markPaid = req.body?.markPaid === true;
       const student: StudentRecord = {
@@ -1739,7 +3792,7 @@ async function startServer() {
         durationWeeks: getCourseDurationWeeks(programmeTrack),
         status: 'Active',
         clearanceStatus: markPaid ? 'Verified' : 'Pending Review',
-        attendancePercent: 100,
+        attendancePercent: 0,
         certificateApproved: false,
         certificateNumber: null,
         certificateApprovedAt: null,
@@ -1762,7 +3815,7 @@ async function startServer() {
         createdAt: now,
         lastLoginAt: null,
         modules: createStarterModules(programmeTrack),
-        schedule: createStarterSchedule(programmeTrack),
+        schedule: createStarterSchedule(programmeTrack, store),
       };
 
       store.students.push(student);
@@ -1807,6 +3860,9 @@ async function startServer() {
       }
       if (typeof req.body?.resetPassword === 'string' && req.body.resetPassword.length >= 8) {
         student.passwordHash = hashPassword(req.body.resetPassword);
+        student.resetCodeHash = null;
+        student.resetCodeExpiresAt = null;
+        student.resetRequestedAt = null;
         appendLoginLog(store, {
           role: 'admin',
           userId: req.auth?.sub || 'ADMIN',
@@ -1911,8 +3967,409 @@ async function startServer() {
         });
       }
 
+      const nextAdmissionStatus = cleanString(req.body?.admissionStatus, 32);
+      if (
+        nextAdmissionStatus === 'Draft' ||
+        nextAdmissionStatus === 'Submitted' ||
+        nextAdmissionStatus === 'Under Review' ||
+        nextAdmissionStatus === 'Approved' ||
+        nextAdmissionStatus === 'Rejected'
+      ) {
+        student.admissionStatus = nextAdmissionStatus;
+        if (nextAdmissionStatus === 'Approved') {
+          student.clearanceStatus = 'Verified';
+        }
+        appendLoginLog(store, {
+          role: 'admin',
+          userId: req.auth?.sub || 'ADMIN',
+          identifier: req.auth?.email || 'admin',
+          displayName: req.auth?.name || 'Administrator',
+          event: `Set Admission Status "${nextAdmissionStatus}" for ${student.studentId}`,
+          success: true,
+          ipAddress: getClientIp(req),
+        });
+      }
+
       savePortalStore(store);
       res.json({student: sanitizeStudentForClient(student)});
+    },
+  );
+
+  // Admin permanently deletes a student record and cascades related uploads, submissions, and student login logs
+  app.delete(
+    '/api/portal/admin/students/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const idx = store.students.findIndex((s) => s.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({error: 'Student record not found.'});
+        return;
+      }
+
+      const [student] = store.students.splice(idx, 1);
+
+      if (student.passportStoredFilename) {
+        removeUploadIfSafe(path.resolve(UPLOADS_DIR, student.passportStoredFilename));
+      }
+      if (student.paymentReceiptStoredFilename) {
+        removeUploadIfSafe(path.resolve(UPLOADS_DIR, student.paymentReceiptStoredFilename));
+      }
+      for (const doc of student.admissionDocuments || []) {
+        if (doc.storedFilename) {
+          removeUploadIfSafe(path.resolve(UPLOADS_DIR, doc.storedFilename));
+        }
+      }
+
+      store.assignmentSubmissions = store.assignmentSubmissions.filter((sub) => {
+        const matches =
+          sub.studentDocId === student.id ||
+          sub.uid === student.id ||
+          sub.studentIdCode === student.studentId;
+        if (matches && sub.attachmentStoredFilename) {
+          removeUploadIfSafe(path.resolve(UPLOADS_DIR, sub.attachmentStoredFilename));
+        }
+        return !matches;
+      });
+
+      store.examSubmissions = store.examSubmissions.filter(
+        (sub) =>
+          sub.studentDocId !== student.id &&
+          sub.uid !== student.id &&
+          sub.studentIdCode !== student.studentId,
+      );
+
+      store.loginLogs = store.loginLogs.filter(
+        (log) => !(log.role === 'student' && log.userId === student.id),
+      );
+
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Deleted Student Record (${student.studentId})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+
+      savePortalStore(store);
+      res.json({deleted: true, id: student.id, studentId: student.studentId});
+    },
+  );
+
+  // Admin removes an extra administrator account (cannot remove self, owner, or the last remaining admin)
+  app.delete(
+    '/api/portal/admin/admins/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const targetId = cleanString(req.params.id, 120);
+      if (!targetId) {
+        res.status(400).json({error: 'Invalid administrator ID.'});
+        return;
+      }
+      if (targetId === req.auth?.sub) {
+        res.status(400).json({error: 'You cannot remove the administrator account you are currently signed in with.'});
+        return;
+      }
+      const store = readPortalStore();
+      const admins = getAllAdmins(store);
+      const target = admins.find((a) => a.id === targetId);
+      if (!target) {
+        res.status(404).json({error: 'Administrator account not found.'});
+        return;
+      }
+      if (target.email.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()) {
+        res.status(400).json({error: 'The primary owner administrator account cannot be removed.'});
+        return;
+      }
+      if (admins.length <= 1) {
+        res.status(400).json({error: 'At least one administrator account must remain active.'});
+        return;
+      }
+      const remaining = admins.filter((a) => a.id !== targetId);
+      store.admins = remaining;
+      if (store.admin && store.admin.id === targetId) {
+        store.admin = remaining[0] ?? null;
+      }
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Removed Administrator Account (${target.email})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+      res.json({deleted: true, id: targetId, email: target.email});
+    },
+  );
+
+  // Admin: Manage Courses & Programmes CRUD
+  app.post(
+    '/api/portal/admin/courses',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const code = cleanString(req.body?.code, 30).toUpperCase();
+      const title = cleanString(req.body?.title, 160);
+      const category = cleanString(req.body?.category, 80) || 'Core & Protection';
+      const summary = cleanMultiline(req.body?.summary, 500);
+      const durationWeeksRaw = Number(req.body?.durationWeeks);
+      const feeNairaRaw = Number(req.body?.feeNaira);
+
+      if (!code || title.length < 3) {
+        res.status(400).json({error: 'Course code and title are required.'});
+        return;
+      }
+      if (!Number.isFinite(durationWeeksRaw) || durationWeeksRaw < 1 || durationWeeksRaw > 52) {
+        res.status(400).json({error: 'Duration must be between 1 and 52 weeks.'});
+        return;
+      }
+      if (!Number.isFinite(feeNairaRaw) || feeNairaRaw < 5000 || feeNairaRaw > 5000000) {
+        res.status(400).json({error: 'Fee must be between ₦5,000 and ₦5,000,000.'});
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const store = readPortalStore();
+      const courses = Array.isArray(store.customCourses) ? store.customCourses : [];
+      const record: AcademyCourseRecord = {
+        id: `crs_${crypto.randomUUID()}`,
+        code,
+        title,
+        category,
+        durationWeeks: Math.round(durationWeeksRaw),
+        feeNaira: Math.round(feeNairaRaw),
+        summary,
+        active: req.body?.active !== false,
+        createdBy: req.auth?.name || req.auth?.email || 'Administrator',
+        createdAt: now,
+        updatedAt: now,
+      };
+      courses.unshift(record);
+      store.customCourses = courses;
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Added Course Programme (${record.code} · ${record.title})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+      res.status(201).json({course: record});
+    },
+  );
+
+  app.delete(
+    '/api/portal/admin/courses/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const existing = Array.isArray(store.customCourses) ? store.customCourses : [];
+      const idx = existing.findIndex((c) => c.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({error: 'Custom course not found.'});
+        return;
+      }
+      const [removed] = existing.splice(idx, 1);
+      store.customCourses = existing;
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Removed Course Programme (${removed.code})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+      res.json({removedId: removed.id});
+    },
+  );
+
+  // Admin: Manage Training Schedules CRUD (syncs matching track sessions into student timetables)
+  app.post(
+    '/api/portal/admin/schedules',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const dateLabel = cleanString(req.body?.dateLabel, 80);
+      const title = cleanString(req.body?.title, 140);
+      const programmeTrack = cleanString(req.body?.programmeTrack, 140) || 'All Programmes';
+      const venue = cleanString(req.body?.venue, 140);
+      const instructor = cleanString(req.body?.instructor, 120) || 'Lead Academy Instructor';
+
+      if (!dateLabel || !title || !venue) {
+        res.status(400).json({error: 'Date label, session title, and venue are required.'});
+        return;
+      }
+
+      const store = readPortalStore();
+      const schedules = Array.isArray(store.academySchedules) ? store.academySchedules : [];
+      const record: AcademyScheduleRecord = {
+        id: `sch_${crypto.randomUUID()}`,
+        dateLabel,
+        title,
+        programmeTrack,
+        venue,
+        instructor,
+        createdBy: req.auth?.name || req.auth?.email || 'Administrator',
+        createdAt: new Date().toISOString(),
+      };
+      schedules.unshift(record);
+      store.academySchedules = schedules;
+
+      // Propagate to matching students' timetables
+      for (const stu of store.students) {
+        if (
+          programmeTrack === 'All Programmes' ||
+          stu.programmeTrack.toLowerCase() === programmeTrack.toLowerCase()
+        ) {
+          stu.schedule.push({
+            id: record.id,
+            dateLabel: record.dateLabel,
+            title: record.title,
+            venue: record.venue,
+            instructor: record.instructor,
+          });
+        }
+      }
+
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Added Training Session (${record.title})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+      res.status(201).json({schedule: record});
+    },
+  );
+
+  app.delete(
+    '/api/portal/admin/schedules/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const existing = Array.isArray(store.academySchedules) ? store.academySchedules : [];
+      const idx = existing.findIndex((s) => s.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({error: 'Training schedule not found.'});
+        return;
+      }
+      const [removed] = existing.splice(idx, 1);
+      store.academySchedules = existing;
+      for (const stu of store.students) {
+        stu.schedule = stu.schedule.filter((item) => item.id !== removed.id);
+      }
+      savePortalStore(store);
+      res.json({removedId: removed.id});
+    },
+  );
+
+  // Admin: Manage & Assign Instructors CRUD
+  app.post(
+    '/api/portal/admin/instructors',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const fullName = cleanString(req.body?.fullName, 120);
+      const specialty = cleanString(req.body?.specialty, 120);
+      const email = cleanString(req.body?.email, 160).toLowerCase();
+      const phone = cleanString(req.body?.phone, 40);
+      const assignedTracksRaw = Array.isArray(req.body?.assignedTracks)
+        ? req.body.assignedTracks
+        : [];
+      const assignedTracks = assignedTracksRaw
+        .map((t: unknown) => cleanString(t, 140))
+        .filter(Boolean)
+        .slice(0, 12);
+
+      if (fullName.length < 2 || !specialty) {
+        res.status(400).json({error: 'Instructor name and specialty are required.'});
+        return;
+      }
+      if (email && !isValidEmail(email)) {
+        res.status(400).json({error: 'Please enter a valid instructor email.'});
+        return;
+      }
+
+      const store = readPortalStore();
+      const instructors = Array.isArray(store.academyInstructors) ? store.academyInstructors : [];
+      const record: AcademyInstructorRecord = {
+        id: `ins_${crypto.randomUUID()}`,
+        fullName,
+        specialty,
+        email,
+        phone,
+        assignedTracks,
+        active: true,
+        createdAt: new Date().toISOString(),
+      };
+      instructors.unshift(record);
+      store.academyInstructors = instructors;
+
+      appendLoginLog(store, {
+        role: 'admin',
+        userId: req.auth?.sub || 'ADMIN',
+        identifier: req.auth?.email || 'admin',
+        displayName: req.auth?.name || 'Administrator',
+        event: `Added Instructor (${record.fullName})`,
+        success: true,
+        ipAddress: getClientIp(req),
+      });
+      savePortalStore(store);
+      res.status(201).json({instructor: record});
+    },
+  );
+
+  app.patch(
+    '/api/portal/admin/instructors/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const instructors = Array.isArray(store.academyInstructors) ? store.academyInstructors : [];
+      const instructor = instructors.find((i) => i.id === req.params.id);
+      if (!instructor) {
+        res.status(404).json({error: 'Instructor not found.'});
+        return;
+      }
+      if (Array.isArray(req.body?.assignedTracks)) {
+        instructor.assignedTracks = req.body.assignedTracks
+          .map((t: unknown) => cleanString(t, 140))
+          .filter(Boolean)
+          .slice(0, 12);
+      }
+      if (typeof req.body?.active === 'boolean') {
+        instructor.active = req.body.active;
+      }
+      if (typeof req.body?.specialty === 'string' && req.body.specialty.trim()) {
+        instructor.specialty = cleanString(req.body.specialty, 120);
+      }
+      savePortalStore(store);
+      res.json({instructor});
+    },
+  );
+
+  app.delete(
+    '/api/portal/admin/instructors/:id',
+    requirePortalAuth('admin'),
+    (req: AuthenticatedRequest, res: Response) => {
+      const store = readPortalStore();
+      const existing = Array.isArray(store.academyInstructors) ? store.academyInstructors : [];
+      const idx = existing.findIndex((i) => i.id === req.params.id);
+      if (idx === -1) {
+        res.status(404).json({error: 'Instructor not found.'});
+        return;
+      }
+      const [removed] = existing.splice(idx, 1);
+      store.academyInstructors = existing;
+      savePortalStore(store);
+      res.json({removedId: removed.id});
     },
   );
 
@@ -1922,142 +4379,139 @@ async function startServer() {
     requirePortalAuth('student'),
     (req: AuthenticatedRequest, res: Response) => {
       uploadAssignmentFile.single('attachment')(req, res, (uploadErr: unknown) => {
-        const cleanupFile = () => {
-          if (req.file?.path) {
-            const resolved = path.resolve(req.file.path);
-            if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
-              fs.unlinkSync(resolved);
+        void (async () => {
+          const cleanupFile = () => {
+            if (req.file?.path) {
+              removeUploadIfSafe(req.file.path);
             }
-          }
-        };
+          };
 
-        if (uploadErr) {
-          res.status(400).json({
-            error: uploadErr instanceof Error ? uploadErr.message : 'Unable to upload assignment file.',
-          });
-          return;
-        }
-
-        const store = readPortalStore();
-        const student = store.students.find((s) => s.id === req.auth?.sub);
-        if (!student) {
-          cleanupFile();
-          res.status(404).json({error: 'Student record not found.'});
-          return;
-        }
-        if (!isStudentUnlocked(student)) {
-          cleanupFile();
-          res.status(402).json({
-            error:
-              'Portal locked: please upload your passport photograph and await administrator confirmation of your course tuition payment before submitting assignments.',
-          });
-          return;
-        }
-
-        const assignmentCode = cleanString(req.body?.assignmentCode, 32).toUpperCase();
-        const assignmentTitle = cleanString(req.body?.assignmentTitle, 160);
-        const weekNumRaw = Number(req.body?.weekNumber);
-        const weekNumber = Number.isInteger(weekNumRaw) && weekNumRaw >= 1 && weekNumRaw <= 4 ? weekNumRaw : 1;
-        const responseText = cleanMultiline(req.body?.responseText, 5000);
-        const rawUrl = cleanString(req.body?.attachmentUrl, 500);
-
-        if (assignmentCode.length < 3 || assignmentTitle.length < 3) {
-          cleanupFile();
-          res.status(400).json({error: 'Valid assignment code and title are required.'});
-          return;
-        }
-        if (responseText.length < 10) {
-          cleanupFile();
-          res.status(400).json({
-            error: 'Please enter a written assignment response (minimum 10 characters).',
-          });
-          return;
-        }
-        if (rawUrl && !isSafeAttachmentUrl(rawUrl)) {
-          cleanupFile();
-          res.status(400).json({error: 'Supporting link must begin with https://'});
-          return;
-        }
-
-        const existingIndex = store.assignmentSubmissions.findIndex(
-          (item) => item.studentDocId === student.id && item.assignmentCode === assignmentCode,
-        );
-        const existing = existingIndex >= 0 ? store.assignmentSubmissions[existingIndex] : null;
-        if (existing && existing.status === 'Graded') {
-          cleanupFile();
-          res.status(409).json({
-            error: 'This assignment has already been graded and locked by an instructor.',
-          });
-          return;
-        }
-
-        const now = new Date().toISOString();
-        let attachmentName = existing?.attachmentName ?? null;
-        let attachmentStoredFilename = existing?.attachmentStoredFilename ?? null;
-        let attachmentUrl = rawUrl || existing?.attachmentUrl || null;
-
-        if (req.file) {
-          const uploadedResolved = path.resolve(req.file.path);
-          if (!uploadedResolved.startsWith(UPLOADS_DIR + path.sep)) {
-            cleanupFile();
-            res.status(400).json({error: 'Invalid upload storage path.'});
+          if (uploadErr) {
+            res.status(400).json({
+              error: uploadErr instanceof Error ? uploadErr.message : 'Unable to upload assignment file.',
+            });
             return;
           }
-          // Replace previous uploaded file if student resubmits before grading
-          if (existing?.attachmentStoredFilename) {
-            const prevPath = path.resolve(UPLOADS_DIR, existing.attachmentStoredFilename);
-            if (prevPath.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(prevPath)) {
-              fs.unlinkSync(prevPath);
-            }
+
+          const store = readPortalStore();
+          const student = store.students.find((s) => s.id === req.auth?.sub);
+          if (!student) {
+            cleanupFile();
+            res.status(404).json({error: 'Student record not found.'});
+            return;
           }
-          attachmentStoredFilename = req.file.filename;
-          attachmentName = cleanString(req.file.originalname, 180) || req.file.filename;
-          attachmentUrl = `/api/portal/assignments/file/${encodeURIComponent(req.file.filename)}`;
-        } else if (cleanString(req.body?.attachmentName, 180)) {
-          attachmentName = cleanString(req.body?.attachmentName, 180);
-        }
+          if (!isStudentUnlocked(student)) {
+            cleanupFile();
+            res.status(402).json({
+              error:
+                'Portal locked: please upload your passport photograph and await administrator confirmation of your course tuition payment before submitting assignments.',
+            });
+            return;
+          }
 
-        const record: AssignmentSubmissionRecord = {
-          id: existing?.id || `asg_${student.id}__${assignmentCode}`,
-          studentDocId: student.id,
-          uid: student.id,
-          studentIdCode: student.studentId,
-          studentName: student.fullName,
-          assignmentCode,
-          assignmentTitle,
-          weekNumber,
-          responseText,
-          attachmentName,
-          attachmentStoredFilename,
-          attachmentUrl,
-          status: 'Submitted',
-          score: null,
-          instructorFeedback: '',
-          submittedAt: now,
-          gradedAt: null,
-          gradedBy: null,
-          createdAt: existing?.createdAt || now,
-          updatedAt: now,
-        };
+          const assignmentCode = cleanString(req.body?.assignmentCode, 32).toUpperCase();
+          const assignmentTitle = cleanString(req.body?.assignmentTitle, 160);
+          const weekNumRaw = Number(req.body?.weekNumber);
+          const weekNumber = Number.isInteger(weekNumRaw) && weekNumRaw >= 1 && weekNumRaw <= 4 ? weekNumRaw : 1;
+          const responseText = cleanMultiline(req.body?.responseText, 5000);
+          const rawUrl = cleanString(req.body?.attachmentUrl, 500);
 
-        if (existingIndex >= 0) {
-          store.assignmentSubmissions[existingIndex] = record;
-        } else {
-          store.assignmentSubmissions.unshift(record);
-        }
+          if (assignmentCode.length < 3 || assignmentTitle.length < 3) {
+            cleanupFile();
+            res.status(400).json({error: 'Valid assignment code and title are required.'});
+            return;
+          }
+          if (responseText.length < 10) {
+            cleanupFile();
+            res.status(400).json({
+              error: 'Please enter a written assignment response (minimum 10 characters).',
+            });
+            return;
+          }
+          if (rawUrl && !isSafeAttachmentUrl(rawUrl)) {
+            cleanupFile();
+            res.status(400).json({error: 'Supporting link must begin with https://'});
+            return;
+          }
 
-        appendLoginLog(store, {
-          role: 'student',
-          userId: student.id,
-          identifier: `${student.studentId} (${student.email})`,
-          displayName: student.fullName,
-          event: `Submitted Assignment ${assignmentCode} (Week ${weekNumber})`,
-          success: true,
-          ipAddress: getClientIp(req),
-        });
+          const existingIndex = store.assignmentSubmissions.findIndex(
+            (item) => item.studentDocId === student.id && item.assignmentCode === assignmentCode,
+          );
+          const existing = existingIndex >= 0 ? store.assignmentSubmissions[existingIndex] : null;
+          if (existing && existing.status === 'Graded') {
+            cleanupFile();
+            res.status(409).json({
+              error: 'This assignment has already been graded and locked by an instructor.',
+            });
+            return;
+          }
 
-        savePortalStore(store);
-        res.status(existing ? 200 : 201).json({assignmentSubmission: record});
+          const now = new Date().toISOString();
+          let attachmentName = existing?.attachmentName ?? null;
+          let attachmentStoredFilename = existing?.attachmentStoredFilename ?? null;
+          let attachmentUrl = rawUrl || existing?.attachmentUrl || null;
+
+          if (req.file) {
+            const uploadedResolved = path.resolve(req.file.path);
+            if (!uploadedResolved.startsWith(UPLOADS_DIR + path.sep)) {
+              cleanupFile();
+              res.status(400).json({error: 'Invalid upload storage path.'});
+              return;
+            }
+            await persistUploadToMongo(req.file);
+            // Replace previous uploaded file if student resubmits before grading
+            if (existing?.attachmentStoredFilename) {
+              removeUploadIfSafe(path.resolve(UPLOADS_DIR, existing.attachmentStoredFilename));
+            }
+            attachmentStoredFilename = req.file.filename;
+            attachmentName = cleanString(req.file.originalname, 180) || req.file.filename;
+            attachmentUrl = `/api/portal/assignments/file/${encodeURIComponent(req.file.filename)}`;
+          } else if (cleanString(req.body?.attachmentName, 180)) {
+            attachmentName = cleanString(req.body?.attachmentName, 180);
+          }
+
+          const record: AssignmentSubmissionRecord = {
+            id: existing?.id || `asg_${student.id}__${assignmentCode}`,
+            studentDocId: student.id,
+            uid: student.id,
+            studentIdCode: student.studentId,
+            studentName: student.fullName,
+            assignmentCode,
+            assignmentTitle,
+            weekNumber,
+            responseText,
+            attachmentName,
+            attachmentStoredFilename,
+            attachmentUrl,
+            status: 'Submitted',
+            score: null,
+            instructorFeedback: '',
+            submittedAt: now,
+            gradedAt: null,
+            gradedBy: null,
+            createdAt: existing?.createdAt || now,
+            updatedAt: now,
+          };
+
+          if (existingIndex >= 0) {
+            store.assignmentSubmissions[existingIndex] = record;
+          } else {
+            store.assignmentSubmissions.unshift(record);
+          }
+
+          appendLoginLog(store, {
+            role: 'student',
+            userId: student.id,
+            identifier: `${student.studentId} (${student.email})`,
+            displayName: student.fullName,
+            event: `Submitted Assignment ${assignmentCode} (Week ${weekNumber})`,
+            success: true,
+            ipAddress: getClientIp(req),
+          });
+
+          savePortalStore(store);
+          res.status(existing ? 200 : 201).json({assignmentSubmission: record});
+        })();
       });
     },
   );
@@ -2066,15 +4520,10 @@ async function startServer() {
   app.get(
     '/api/portal/assignments/file/:filename',
     requirePortalAuth(),
-    (req: AuthenticatedRequest, res: Response) => {
+    async (req: AuthenticatedRequest, res: Response) => {
       const rawFilename = cleanString(req.params.filename, 180);
       if (!/^[a-zA-Z0-9._-]+$/.test(rawFilename)) {
         res.status(400).json({error: 'Invalid filename.'});
-        return;
-      }
-      const resolvedPath = path.resolve(UPLOADS_DIR, rawFilename);
-      if (!resolvedPath.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
-        res.status(404).json({error: 'Assignment attachment not found.'});
         return;
       }
 
@@ -2091,7 +4540,10 @@ async function startServer() {
         return;
       }
 
-      res.download(resolvedPath, rawFilename);
+      await sendStoredUpload(res, rawFilename, {
+        disposition: 'attachment',
+        notFoundMessage: 'Assignment attachment not found.',
+      });
     },
   );
 
@@ -2549,6 +5001,10 @@ async function startServer() {
         return;
       }
 
+      if (req.file) {
+        await persistUploadToMongo(req.file);
+      }
+
       const record: SubmissionRecord = {
         id: makeRefId('UMB-APP'),
         type: 'career',
@@ -2696,9 +5152,24 @@ async function startServer() {
     res.status(404).json({error: 'API endpoint not found.'});
   });
 
+  await initMongoAcademyStore();
+  return app;
+}
+
+let cachedServerlessAppPromise: Promise<express.Express> | null = null;
+
+export async function createApp(): Promise<express.Express> {
+  if (!cachedServerlessAppPromise) {
+    cachedServerlessAppPromise = buildExpressApp();
+  }
+  return cachedServerlessAppPromise;
+}
+
+async function startServer() {
+  const app = await createApp();
   const httpServer = http.createServer(app);
 
-  if (!IS_PRODUCTION) {
+  if (!IS_PRODUCTION && !IS_VERCEL) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {
@@ -2709,7 +5180,7 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (!IS_VERCEL) {
     const distDir = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distDir, {index: false}));
     app.get('*', (_req: Request, res: Response) => {
@@ -2717,12 +5188,27 @@ async function startServer() {
     });
   }
 
+  const shutdown = () => {
+    void closeMongoAcademyStore().finally(() => {
+      httpServer.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`UMBRA VIP server listening on http://0.0.0.0:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+const isDirectRun =
+  !IS_VERCEL &&
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

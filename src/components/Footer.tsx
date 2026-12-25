@@ -72,6 +72,7 @@ export const Footer: React.FC<FooterProps> = ({onNavigate}) => {
                 {label: 'Martial Arts', path: '/martial-arts'},
                 {label: 'Security Store', path: '/store'},
                 {label: 'Training Academy', path: '/training-academy'},
+                {label: 'Our Partners', path: '/partners'},
                 {label: 'Careers', path: '/careers'},
                 {label: 'Recruitment', path: '/recruitment'},
                 {label: 'Contact Us', path: '/contact'},

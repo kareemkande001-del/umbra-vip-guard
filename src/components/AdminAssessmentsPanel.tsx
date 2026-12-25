@@ -167,7 +167,7 @@ export const AdminAssessmentsPanel: React.FC<AdminAssessmentsPanelProps> = ({
               maxLength={32}
               value={code}
               onChange={(e) => setCode(e.target.value)}
-              placeholder="e.g., ASG-W2B"
+              placeholder="Assignment code"
               className="w-full px-3 py-2 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm font-mono"
             />
           </div>
@@ -201,7 +201,7 @@ export const AdminAssessmentsPanel: React.FC<AdminAssessmentsPanelProps> = ({
               maxLength={120}
               value={dueLabel}
               onChange={(e) => setDueLabel(e.target.value)}
-              placeholder="End of Week 2 · Friday 17:00 WAT"
+              placeholder="Due date or week schedule"
               className="w-full px-3 py-2 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm"
             />
           </div>
@@ -218,7 +218,7 @@ export const AdminAssessmentsPanel: React.FC<AdminAssessmentsPanelProps> = ({
               maxLength={160}
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="e.g., Diplomatic Gate Access Protocol Exercise"
+              placeholder="Assignment title"
               className="w-full px-3 py-2 rounded-md bg-[#F8F9FB] border border-slate-300 text-sm"
             />
           </div>
